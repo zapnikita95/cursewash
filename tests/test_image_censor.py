@@ -137,6 +137,18 @@ class ImageCensorTests(unittest.TestCase):
                 result=censor_image(source,out,collect_rewrite=True)
             self.assertEqual([x['text'] for x in result['censored']],['ёбать'])
             self.assertEqual(result['rewrite_candidates'][0]['word_box'],[20,10,70,30])
+            self.assertEqual(result['ocr_passes']['accurate_recovered'],1)
+
+    def test_accurate_model_skips_a_valid_obscene_lexeme(self):
+        with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as tmp:
+            source,out=Path(tmp)/'source.png',Path(tmp)/'out.png'
+            Image.new('RGBA',(160,90),'white').save(source)
+            def tess(image,psm='11',**kwargs):
+                if kwargs.get('tessdata_dir'):raise AssertionError('unnecessary accurate pass')
+                return [{'text':'ёбать','x':20,'y':10,'width':50,'height':20}] if image.size==(160,90) else []
+            with patch('image_censor.easy_ocr',return_value=[]),patch('image_censor.tesseract_ocr',side_effect=tess),patch('image_censor._accurate_tesseract_dir',return_value=Path(tmp)),patch('image_censor._rotated_text_fallback',return_value=[]):
+                result=censor_image(source,out,collect_rewrite=True)
+            self.assertEqual(result['ocr_passes']['accurate'],'skipped')
 
     def test_original_cannot_be_overwritten(self):
         with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as tmp:

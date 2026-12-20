@@ -26,6 +26,11 @@ class PublicSetupTests(unittest.TestCase):
                 self.assertIsNotNone(result)
                 self.assertFalse(profanity_spans(result['replacement']))
 
+    def test_unreadable_context(self):
+        from rewrite_pipeline import _unreadable_ocr_context
+        self.assertTrue(_unreadable_ocr_context({'text':'Ебалиь.','context':'Ебалиь или был пл цливвллль','source_confidence':0.0}))
+        self.assertFalse(_unreadable_ocr_context({'text':'Ёбать','context':'Ёбать ты молодец','source_confidence':0.0}))
+
     def test_audio_timestamps(self):
         segments = [SimpleNamespace(words=[
             SimpleNamespace(word='привет', start=0, end=0.3),

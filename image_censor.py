@@ -330,6 +330,7 @@ def _rotated_text_fallback_small(image: Image.Image, changed_mask: Image.Image |
                                 protected.append([max(0,math.floor(ox)),max(0,math.floor(oy)),
                                                   min(rotated.width,math.ceil(ox+ow)),min(rotated.height,math.ceil(oy+oh))])
                             rewrite_candidates.append({'text':str(word.get('text','')),
+                                'source_confidence':word.get('confidence'),
                                 'word_box':[wx,wy,wx+ww,wy+wh],'blur_box':candidate,
                                 'rotated_blur_box':rotated_blur_box,
                                 'context':_nearby_rewrite_context(word,words,1,0),
@@ -690,6 +691,7 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
     preview = Image.new('RGB', (width * scale + 2 * pad, height * scale + 2 * pad), 'white')
     enlarged = original.resize((width * scale, height * scale), Image.Resampling.LANCZOS)
     preview.paste(enlarged, (pad, pad), enlarged.getchannel('A'))
+    ocr_passes={'raw_line_recovered':0,'accurate':'not_applicable','accurate_recovered':0}
     if ocr is None:
         tess = [_correct_tesseract_word(w) for w in tesseract_ocr(original)]
         for word in tess:
@@ -780,6 +782,7 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
                         if not re.fullmatch(r'[А-Яа-яЁё]{2,30}',str(found.get('text',''))) or is_profanity(found['text']):continue
                         if not any(overlaps(found,other) for other in raw_line_words):
                             raw_line_words.append(found)
+                if psm=='13':ocr_passes['raw_line_recovered']+=len(added)
         for target in raw_line_matches:
             for found in raw_line_words:
                 xgap=max(0,max(target['x'],found['x'])-min(target['x']+target['width'],found['x']+found['width']))
@@ -925,12 +928,21 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
         # word missed by the fast engine. Run it only on a clean result or
         # a detected but morphologically unreadable word.
         best_path=_accurate_tesseract_dir()
+        ocr_passes['accurate']='unavailable' if best_path is None else 'skipped'
         if best_path is not None:
             try:
                 morph=_rewrite_context_dictionary()
+                from rewrite_policy import _recognized_profane_word,_contextual_fallback
                 def known(word):
                     token=str(word.get('text','')).strip('.,!?…:;«»"_`')
-                    return bool(re.fullmatch(r'[А-Яа-яЁё]+',token)) and morph.word_is_known(token.casefold())
+                    if not re.fullmatch(r'[А-Яа-яЁё]+',token):return False
+                    token=token.casefold()
+                    # The normal Russian dictionary intentionally excludes
+                    # many obscenities. Reuse the production lexical and
+                    # morphology rules instead of treating them as OCR noise.
+                    if is_profanity(token):
+                        return _recognized_profane_word(token,morph) or bool(_contextual_fallback(token,token,0,morph))
+                    return morph.word_is_known(token)
                 seen=[word for word in tess+refined+easy if is_profanity(word.get('text',''))]
                 if not seen or any(not known(word) for word in seen):
                     ratio=min(2.,1280/max(width,height))
@@ -940,6 +952,7 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
                     sample.paste(rgba,mask=rgba.getchannel('A'))
                     sx,sy=sample.width/width,sample.height/height
                     accurate=tesseract_ocr(sample,'11',glyphs_if_profanity=True,tessdata_dir=best_path)
+                    ocr_passes['accurate']='complete'
                     context_words=[{'text':item['text'],'x':item['x']/sx,'y':item['y']/sy,
                                     'width':item['width']/sx,'height':item['height']/sy} for item in accurate]
                     for found in accurate:
@@ -958,10 +971,11 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
                             continue
                         if collect_rewrite:found['_context_words']=context_words
                         refined.append(found)
+                        ocr_passes['accurate_recovered']+=1
             except (OSError,ValueError,TypeError,RuntimeError,ImportError,subprocess.SubprocessError):
                 # The fast local route remains available if the optional
                 # model cannot be used; it already completed above.
-                pass
+                ocr_passes['accurate']='failed'
         strong=tess+refined
         words = strong + [word for word in easy if not (is_profanity(word.get('text','')) and
                     any(is_profanity(other.get('text','')) and overlaps(word,other) for other in strong))]
@@ -1018,6 +1032,7 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
                     context = _nearby_rewrite_context(original_word, words, scale, pad)
                 context = _refine_local_context(context_source, original_word, words, scale, pad, context)
                 rewrite_candidate={'text': str(original_word.get('text', '')),
+                    'source_confidence':original_word.get('confidence'),
                     'word_box': [x,y,x+w,y+h], 'blur_box': match['box'],
                     'context': context or str(original_word.get('text', '')),
                     'line_height': _rewrite_line_height(original_word, words, scale, pad),
@@ -1047,6 +1062,7 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
     else:
         original.save(destination, format='PNG')
     report = {'source': str(source), 'output': str(destination), 'recognized': [str(w.get('text', '')) for w in words], 'censored': matches,
+              'ocr_passes':ocr_passes,
               'cloud_review':cloud_meta}
     if collect_rewrite:
         report['rewrite_candidates'] = rewrite_candidates

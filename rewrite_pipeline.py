@@ -11,6 +11,22 @@ from image_censor import censor_image
 from rewrite_policy import trusted_replacement,guarded_model_replacement
 from rewrite_render import infer_colour_variant,render_coloured_word,render_flat_word,render_outlined_photo_word,render_neutral_word,render_textured_word,render_transparent_outline_word,render_edge_inpaint_word,render_transparent_components_word,render_reconstructed_word,render_readable_caption,verify_rendered_word
 
+def _unreadable_ocr_context(candidate):
+ """Avoid inventing a meaning when both word and its context are OCR noise."""
+ confidence=candidate.get('source_confidence')
+ if not isinstance(confidence,(int,float)) or confidence>.05:return False
+ from censor_rewrite import _morph
+ from rewrite_policy import _recognized_profane_word,_contextual_fallback,_SHORT_CLEAN
+ from russian_profanity import is_profanity
+ morph=_morph()
+ target=''.join(re.findall(r'[А-Яа-яЁё]+',str(candidate.get('text','')))).casefold()
+ if not target or _recognized_profane_word(target,morph) or _contextual_fallback(target,target,0,morph):return False
+ words=re.findall(r'[А-Яа-яЁё]+',str(candidate.get('context','')).casefold())
+ unknown=[word for word in words if word!=target and word not in _SHORT_CLEAN and not is_profanity(word)
+          and (not morph.word_is_known(word) or all('Abbr' in form.tag for form in morph.parse(word)))]
+ return len(unknown)>=2
+
+
 def unresolved_rewrite_count(report):
  """Count confirmed detections not replaced in a committed output."""
  if isinstance(report.get('rewrite_unresolved'),int):
@@ -103,7 +119,8 @@ def censor_and_rewrite(source,destination,*,censor_fn=censor_image,cloud_vision=
  detected_count=len(detected) if isinstance(detected,list) else int(detected or 0)
  diagnostics={'detected':detected_count,'candidates':len(candidates),'unlocated':max(0,detected_count-len(candidates)),'no_candidate':0,'render_hold':0,'verify_hold':0,'exceptions':0,'rewritten':0}
  result['rewrite_diagnostics']=diagnostics
- emit({'stage':'ocr','outcome':'complete','detected':detected_count,'candidates':len(candidates)})
+ emit({'stage':'ocr','outcome':'complete','detected':detected_count,'candidates':len(candidates),
+       'passes':result.get('ocr_passes')})
  if diagnostics['unlocated']:emit({'stage':'geometry','outcome':'unlocated','count':diagnostics['unlocated']})
  if not candidates or not destination.is_file():
   return result
@@ -123,6 +140,10 @@ def censor_and_rewrite(source,destination,*,censor_fn=censor_image,cloud_vision=
    if isinstance(target,str) and not c.get('punctuation_hint'):target=target.rstrip('.,:;')
    context=c.get('context','');key=None
    chosen=trusted_replacement(context,target)
+   if not chosen and _unreadable_ocr_context(c):
+    diagnostics['no_candidate']+=1
+    event({'stage':'semantic','outcome':'no_candidate','reason':'unreadable_ocr_context'})
+    continue
    if not chosen:
     key=(context,target) if isinstance(context,str) and isinstance(target,str) else None
     chosen=proposal_cache.get(key) if isinstance(proposal_cache,dict) and key is not None else None
