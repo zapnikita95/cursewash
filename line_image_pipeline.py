@@ -14,7 +14,7 @@ from PIL import Image, ImageOps
 
 from line_ocr import recognize_lines, recognize_crop, normalize_profanity, LineOCRError
 from line_semantic import plan_edits, apply_line_edits
-from line_style import LinePlane, infer_style, render_span
+from line_style import LinePlane, infer_style, render_span, expand_line_for_text, proportional_fallback_style
 from russian_profanity import is_profanity
 from image_censor import blur_detected, tesseract_ocr
 
@@ -120,35 +120,47 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
 
 
 def _render_line(plane, current, style, plan, emit):
-    """Render the complete affected row with one typographic profile.
-
-    The semantic edits remain word-level for accounting; the actual pixels
-    are committed as one row, including untouched words and punctuation.
-    """
+    """Render a complete row, preferring source height and verified text."""
     styles = [style] + style.get('_alternatives', [])
     had_render = False
-    for candidate in styles:
-        edits = [dict(edit, replacement=edit['replacement'].upper())
-                 if candidate.get('uppercase') is True else edit
-                 for edit in plan['edits']]
-        expected = apply_line_edits(plane.line, edits)
-        candidate_plan = dict(plan, edits=edits, expected=expected)
-        result = render_span(plane, current, candidate, 0,
-                             len(plane.line['text']), expected)
+
+    def attempt(work_plane,work_style,candidate,edits,expected):
+        nonlocal had_render
+        candidate_plan=dict(plan,edits=edits,expected=expected)
+        result=render_span(work_plane,current,work_style,0,len(plane.line['text']),expected)
         if result is None:
-            continue
-        proposed, evidence = result
-        had_render = True
-        verified, reads = _verify_line(plane, proposed, candidate_plan,
-                                       style=candidate, evidence=evidence)
-        emit({'stage': 'line_reflow', 'outcome': 'verified' if verified else 'rejected',
-              'line_box': plane.line['box'], 'font': candidate['font'],
-              'score': candidate['score'],
-              'reads': [{k: v for k, v in read.items() if k != 'text'} for read in reads]})
+            return None
+        proposed,evidence=result
+        had_render=True
+        verified,reads=_verify_line(work_plane,proposed,candidate_plan,
+                                    style=work_style,evidence=evidence)
+        emit({'stage':'line_reflow','outcome':'verified' if verified else 'rejected',
+              'line_box':plane.line['box'],'font':candidate['font'],'score':candidate['score'],
+              'height_ratio':evidence.get('height_ratio'),'horizontal_scale':evidence.get('horizontal_scale'),
+              'layout':evidence.get('render_layout'),'padding':evidence.get('horizontal_padding'),
+              'reads':[{k:v for k,v in read.items() if k!='text'} for read in reads]})
         if verified:
-            evidence = dict(evidence, render_scope='line', rendered_text=expected)
-            return proposed, [(edit, evidence) for edit in edits], candidate, None
-    return current, [], style, 'verify_hold' if had_render else 'render_hold'
+            evidence=dict(evidence,render_scope='line',rendered_text=expected)
+            return proposed,[(edit,evidence) for edit in edits],candidate,None
+        return None
+
+    for fallback in (False,True):
+        for candidate in styles:
+            edits=[dict(edit,replacement=edit['replacement'].upper())
+                   if candidate.get('uppercase') is True else edit for edit in plan['edits']]
+            expected=apply_line_edits(plane.line,edits)
+            if fallback:
+                attempts=[(plane,proportional_fallback_style(plane,candidate))]
+            else:
+                extended,extended_style=expand_line_for_text(plane,candidate,expected)
+                attempts=[(extended,extended_style)]
+                if extended is not plane:
+                    attempts.append((plane,candidate))
+            for work_plane,work_style in attempts:
+                accepted=attempt(work_plane,work_style,candidate,edits,expected)
+                if accepted is not None:
+                    return accepted
+    return current,[],style,'verify_hold' if had_render else 'render_hold'
 
 
 def _blur(current,line,word,neighbours=()):

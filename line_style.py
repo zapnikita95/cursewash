@@ -147,9 +147,11 @@ def _warp_rgba(array,matrix,size,border_mode):
 
 class LinePlane:
     """Rectify the entire detector polygon, preserving the original coordinates."""
-    def __init__(self, source, line, neighbours=()):
+    def __init__(self, source, line, neighbours=(), horizontal_padding=(0, 0)):
         self.source = np.asarray(source.convert('RGBA'))
         self.line = line
+        self.neighbours = tuple(neighbours)
+        self.horizontal_padding = tuple(map(int, horizontal_padding))
         polygon = np.asarray(line['polygon'], dtype=np.float32)
         if polygon.shape != (4,2):
             l,t,r,b = line['box']
@@ -158,8 +160,13 @@ class LinePlane:
         height = max(4, round(max(np.linalg.norm(polygon[3]-polygon[0]), np.linalg.norm(polygon[2]-polygon[1]))))
         self.pad = max(3, min(12, round(height*.12)))
         p = self.pad
-        self.width, self.height = width+2*p, height+2*p
-        destination = np.float32([[p,p],[p+width-1,p],[p+width-1,p+height-1],[p,p+height-1]])
+        extra_left,extra_right=self.horizontal_padding
+        self.base_left=extra_left
+        self.base_right=extra_left+width+2*p
+        self.width,self.height=width+2*p+extra_left+extra_right,height+2*p
+        origin=p+extra_left
+        destination=np.float32([[origin,p],[origin+width-1,p],
+                                [origin+width-1,p+height-1],[origin,p+height-1]])
         self.matrix = cv2.getPerspectiveTransform(polygon, destination)
         self.inverse = cv2.getPerspectiveTransform(destination, polygon)
         self.original = self.warp(self.source)
@@ -169,15 +176,23 @@ class LinePlane:
         # their actual lanes at the midpoint of the two line centres.
         centre=self.height/2
         lane=np.ones((self.height,self.width),np.uint8)
-        for neighbour in neighbours:
+        for neighbour in self.neighbours:
             if neighbour is line:continue
             x1,y1,x2,y2=neighbour['box']
             other_polygon=neighbour.get('polygon')
             if other_polygon is None or len(other_polygon)!=4:
                 other_polygon=[[x1,y1],[x2,y1],[x2,y2],[x1,y2]]
             converted=cv2.perspectiveTransform(np.float32([other_polygon]),self.matrix)[0]
+            if extra_left or extra_right:
+                # Reserve other recognized text even when the new horizontal
+                # strip reaches a separate caption at the same height.
+                protected=np.zeros_like(lane)
+                cv2.fillPoly(protected,[np.round(converted).astype(np.int32)],255)
+                protected=cv2.dilate(protected,np.ones((5,5),np.uint8))
+                protected[:,self.base_left:self.base_right]=0
+                lane[protected>0]=0
             low=converted.min(axis=0);high=converted.max(axis=0)
-            common=max(0,min(self.width,high[0])-max(0,low[0]))
+            common=max(0,min(self.base_right,high[0])-max(self.base_left,low[0]))
             other_centre=float((low[1]+high[1])/2)
             separation=abs(other_centre-centre)
             other_height=float(high[1]-low[1])
@@ -229,8 +244,8 @@ class LinePlane:
         after = [box for char,box in self.char_boxes if char['start']>=end]
         if not selected and not (start==0 and end==len(self.line['text'])):
             return None
-        left = min((b[0] for b in selected), default=self.pad)
-        right = max((b[2] for b in selected), default=self.width-self.pad)
+        left = min((b[0] for b in selected), default=self.base_left+self.pad)
+        right = max((b[2] for b in selected), default=self.base_right-self.pad)
         # CTC cell edges can be inside an actual terminal glyph. Midpoints
         # protect neighbouring words; terminal words use the outer detector.
         l = max(0, (max(b[2] for b in before)+left)//2) if before else 0
@@ -652,7 +667,7 @@ def _source_glyph_support(plane,style,start,end):
     return expected if count>=4 and matched>=max(3,count*.60) else None
 
 
-def _outline(plane, mask, ink_color):
+def _outline_legacy(plane, mask, ink_color):
     rgba=plane.original
     rgb=rgba[:,:,:3].astype(np.int16)
     ink=mask>0
@@ -719,6 +734,205 @@ def _outline(plane, mask, ink_color):
     if best[1]:
         return best[1],best[2]
     return 0,None
+
+
+
+def _outline_radial(plane, mask, ink_color):
+    """Measure an outline as a repeated radial colour band around glyph ink."""
+    rgba = plane.original
+    rgb = rgba[:,:,:3].astype(np.int16)
+    alpha = rgba[:,:,3]
+    valid = plane.valid
+    ink = (mask>0)&valid
+    if not ink.any():
+        return 0,None
+    # The palette mask can contain blended edge pixels. A core colour mask
+    # provides a more faithful place to measure the start of the stroke.
+    color = np.asarray(ink_color)
+    fill_delta = np.linalg.norm(rgb-color,axis=2)
+    refined = ink & (fill_delta < 52)
+    if refined.sum() >= .65*ink.sum() and refined.sum()>=8 and np.any(refined,axis=0).sum()>=.88*np.any(ink,axis=0).sum():
+        ink = refined
+    height = max(5,int(np.ptp(np.where(ink)[0])+1))
+    radius = max(2,min(12,round(height*.16)))
+    distance = cv2.distanceTransform((~ink).astype(np.uint8),cv2.DIST_L2,5)
+    ring = (distance>0)&(distance<=radius+.5)&valid&(alpha>125)
+    if not ring.any():
+        return 0,None
+    samples = rgb[ring]
+    candidates = []
+    # Narrow palette modes avoid choosing a median between fill antialiasing,
+    # genuine stroke and picture colours.
+    q = samples//16
+    packed=q[:,0]*256+q[:,1]*16+q[:,2]
+    keys,counts=np.unique(packed,return_counts=True)
+    for code in keys[np.argsort(counts)[-10:]]:
+        group=samples[packed==code]
+        if len(group)<4:
+            continue
+        mode=np.median(group,axis=0)
+        close=samples[np.linalg.norm(samples-mode,axis=1)<30]
+        candidates.append(np.median(close,axis=0))
+    for selector in (samples.max(axis=1)<100,samples.min(axis=1)>170):
+        if selector.sum()>=max(4,len(samples)*.08):
+            candidates.append(np.median(samples[selector],axis=0))
+    candidates.append(np.median(samples,axis=0))
+    annuli=[(distance>width-.5)&(distance<=width+.5)&valid for width in range(1,radius+1)]
+    far=(distance>radius+.5)&(distance<=radius+max(3,radius)+.5)&valid
+    transparent = float(np.mean(alpha[valid]<100))>.12
+    best=None
+    for other in candidates:
+        contrast=float(np.linalg.norm(other-color))
+        if contrast<55:
+            continue
+        tolerance=max(24,min(64,contrast*.37))
+        match=(np.linalg.norm(rgb-other,axis=2)<tolerance)&(alpha>125)
+        shares=np.array([float(np.mean(match[band])) if band.any() else 0. for band in annuli])
+        peak=float(shares[:min(4,len(shares))].max())
+        far_share=float(np.mean(match[far])) if far.any() else 0.
+        if peak<.27 or peak<far_share+.13:
+            continue
+        # A real contour must form a near-to-far transition for many letters.
+        # Transparent pixels count as absence of the contour even when the
+        # remainder of the image contains identically coloured artwork.
+        threshold=max(.16,far_share+.08,peak*.45)
+        supported=[]
+        for i,share in enumerate(shares,1):
+            if share>=threshold:
+                supported.append(i)
+            elif supported or i>2:
+                break
+        if not supported:
+            continue
+        width=max(supported)
+        near=(distance>0)&(distance<=width+.5)&valid
+        outside=(distance>width+1)&(distance<=width+max(3,width+1)+.5)&valid
+        local=[]
+        local_gain=[]
+        for char,(l,t,r,b) in plane.char_boxes:
+            if not char['text'].isalpha() or char.get('confidence',0)<.5:
+                continue
+            x1,y1=max(0,l-radius),max(0,t-radius)
+            x2,y2=min(plane.width,r+radius),min(plane.height,b+radius)
+            nr=near[y1:y2,x1:x2]; fr=outside[y1:y2,x1:x2]
+            if nr.sum()<6:
+                continue
+            near_ch=float(np.mean(match[y1:y2,x1:x2][nr]))
+            local.append(near_ch)
+            if fr.sum()>=6:
+                local_gain.append(near_ch-float(np.mean(match[y1:y2,x1:x2][fr])))
+        if len(local)>=4 and (np.median(local)<.25 or np.mean(np.asarray(local)>.20)<.60):
+            continue
+        # Opaque pictures require separation from neighbouring background;
+        # alpha silhouettes have independent contour evidence.
+        if not transparent and len(local_gain)>=3 and np.median(local_gain)<.10:
+            continue
+        mid=float(np.mean(match[near]))
+        beyond=float(np.mean(match[outside])) if outside.any() else far_share
+        if mid-beyond<(.10 if transparent else .13):
+            continue
+        score=(.6*(peak-far_share)+.4*(mid-beyond))*min(1.6,contrast/130.)
+        if best is None or score>best[0]:
+            best=(score,width,tuple(map(int,other)))
+    return (best[1],best[2]) if best else (0,None)
+
+def _outline_local_support(plane, ink, color, width, distance):
+    rgb=plane.original[:,:,:3].astype(np.int16)
+    alpha=plane.original[:,:,3]
+    match=(np.linalg.norm(rgb-np.asarray(color),axis=2)<55)&(alpha>130)
+    near=(distance>0)&(distance<=width+.5)&plane.valid
+    far=(distance>width+1)&(distance<=width+max(3,width+1)+.5)&plane.valid
+    gain=[]
+    for char,(l,t,r,b) in plane.char_boxes:
+        if not char['text'].isalpha() or char.get('confidence',0)<.5:
+            continue
+        pad=max(3,width+2)
+        x1,y1=max(0,l-pad),max(0,t-pad)
+        x2,y2=min(plane.width,r+pad),min(plane.height,b+pad)
+        n,f=near[y1:y2,x1:x2],far[y1:y2,x1:x2]
+        if n.sum()<5 or f.sum()<6:
+            continue
+        m=match[y1:y2,x1:x2]
+        gain.append(float(m[n].mean()-m[f].mean()))
+    return (float(np.median(gain)) if gain else 0.,len(gain))
+
+def _outline_refined_color(plane, ink, color, width, ink_color, distance):
+    # Recover a saturated core from observed contour pixels, without
+    # manufacturing an RGB value absent from the source image.
+    rgb=plane.original[:,:,:3].astype(np.float32)
+    alpha=plane.original[:,:,3]
+    near=(distance>0)&(distance<=width+.5)&plane.valid&(alpha>160)
+    chosen=np.asarray(color,dtype=np.float32)
+    fill=np.asarray(ink_color,dtype=np.float32)
+    close=near&(np.linalg.norm(rgb-chosen,axis=2)<83)
+    samples=rgb[close]
+    if len(samples)<18:
+        return color
+    # The outer edge antialias tends to blend the contour into either
+    # fill or background. Prefer a robust high-contrast portion of the
+    # local stroke band, rather than a single extreme pixel.
+    contrast=np.linalg.norm(samples-fill,axis=1)
+    core=samples[contrast>=np.quantile(contrast,.70)]
+    if len(core)<6:
+        return color
+    refined=np.median(core,axis=0)
+    if np.linalg.norm(refined-chosen)>65:
+        return color
+    # Reject isolated palette extremes: require repeated support in the
+    # actual stroke band of several characters where available.
+    stable=(np.linalg.norm(rgb-refined,axis=2)<40)&(alpha>130)
+    local=[]
+    for char,(l,t,r,b) in plane.char_boxes:
+        if not char['text'].isalpha() or char.get('confidence',0)<.5:
+            continue
+        x1,y1=max(0,l-width),max(0,t-width)
+        x2,y2=min(plane.width,r+width),min(plane.height,b+width)
+        region=near[y1:y2,x1:x2]
+        if region.sum()>=5:
+            local.append(float(np.mean(stable[y1:y2,x1:x2][region])))
+    if len(local)>=4 and (np.median(local)<.10 or np.mean(np.asarray(local)>.07)<.55):
+        return color
+    return tuple(map(int,refined))
+
+def _outline(plane, mask, ink_color):
+    # Keep the existing high-confidence contour geometry; radial evidence
+    # recovers an otherwise invisible alpha outline or vetoes an opaque
+    # photo patch that has no repeated near-to-far transition.
+    base_width,base_color=_outline_legacy(plane,mask,ink_color)
+    proposed_width,proposed_color=_outline_radial(plane,mask,ink_color)
+    ink=(mask>0)&plane.valid
+    if not ink.any():
+        return 0,None
+    distance=cv2.distanceTransform((~ink).astype(np.uint8),cv2.DIST_L2,5)
+    transparent=float(np.mean(plane.original[:,:,3][plane.valid]<100))>.12
+    if base_width:
+        if not proposed_width and not transparent:
+            gain,count=_outline_local_support(plane,ink,base_color,base_width,distance)
+            if count>=3 and gain<.09:
+                return 0,None
+        if proposed_width and not transparent and np.linalg.norm(np.asarray(base_color)-np.asarray(proposed_color))<65 and abs(proposed_width-base_width)>=2:
+            old_gain,old_n=_outline_local_support(plane,ink,base_color,base_width,distance)
+            new_gain,new_n=_outline_local_support(plane,ink,proposed_color,proposed_width,distance)
+            if min(old_n,new_n)>=3 and new_gain>old_gain+.10:
+                base_width,base_color=proposed_width,proposed_color
+        # Thick outlines need not be reinforced merely because the fill
+        # was blurred by the source encoding; preserve width in agreement.
+        width,color=base_width,base_color
+    elif proposed_width:
+        gain,count=_outline_local_support(plane,ink,proposed_color,proposed_width,distance)
+        if transparent:
+            # Thin transparent borders are frequently represented by a
+            # 1–2px blended band. Keep radius from expanding into halo.
+            width,color=proposed_width,proposed_color
+            if width==2 and float(np.mean(plane.original[:,:,3][distance>width+1]<100))>.5:
+                width=1
+        elif count>=4 and gain>.22 and np.linalg.norm(np.asarray(ink_color)-np.asarray(proposed_color))>=115:
+            width,color=proposed_width,proposed_color
+        else:
+            return 0,None
+    else:
+        return 0,None
+    return width,_outline_refined_color(plane,ink,color,width,ink_color,distance)
 
 
 def _letter_band(core):
@@ -838,6 +1052,148 @@ def infer_style(plane, preferred=None):
     return selected
 
 
+def expand_line_for_text(plane, style, text):
+    """Add horizontal room only to the render plane, never the source mask."""
+    measured=tight(_letter_band(style['mask']))
+    original=tight(glyph_mask(style['font'],plane.line['text']))
+    replacement=tight(glyph_mask(style['font'],text))
+    if measured is None or original is None or replacement is None:
+        return plane,style
+    old_shape,new_shape=original[0],replacement[0]
+    if style.get('shear'):
+        old_shape=_shear(old_shape,style['shear'])
+        new_shape=_shear(new_shape,style['shear'])
+    old_width=measured[0].shape[1]
+    expected=old_width*new_shape.shape[1]/max(1,old_shape.shape[1])
+    deficit=expected-old_width
+    # If the phrase already fits at source height with only a mild,
+    # uniform width change, keep the old caption footprint.
+    available=old_width+2*min(plane.pad,max(2,round(measured[0].shape[0]*.12)))
+    if deficit<=max(5.,plane.pad*1.5) or expected<=available/.88:
+        return plane,style
+    # Request enough room on each side so an image edge on one side does
+    # not force shrinking when the other side is available.
+    extra=min(round(deficit+style['stroke']+4),
+              max(plane.pad,round(old_width*.85+measured[0].shape[0])))
+    if extra<=0:
+        return plane,style
+    expanded=LinePlane(Image.fromarray(plane.source),plane.line,plane.neighbours,
+                       horizontal_padding=(extra,extra))
+    mask=np.pad(style['mask'],((0,0),(extra,extra)))
+    return expanded,dict(style,mask=mask)
+
+
+def _line_room(plane, box, ink_box, core, stroke):
+    """Find a contiguous safe horizontal interval around original ink."""
+    l,t,r,b=box
+    lx,ly,rx,by=ink_box
+    old_height=by-ly
+    margin=min(plane.pad,max(2,round(old_height*.12)))
+    extra_left,extra_right=plane.horizontal_padding
+    left=max(0,lx-margin-extra_left)
+    right=min(r-l,rx+margin+extra_right)
+    if not (extra_left or extra_right):
+        return left,right
+    # In a stacked caption, the neighbouring row gives physical alignment
+    # evidence. Expand into that caption's width with a small margin rather
+    # than encroaching on the illustrated subject next to the text block.
+    related=[]
+    height=max(1,plane.height-2*plane.pad)
+    original_left=plane.base_left+plane.pad
+    original_right=plane.base_right-plane.pad
+    for neighbour in plane.neighbours:
+        if neighbour is plane.line:
+            continue
+        polygon=neighbour.get('polygon')
+        if polygon is None or len(polygon)!=4:
+            a,u,c,v=neighbour['box']
+            polygon=[[a,u],[c,u],[c,v],[a,v]]
+        points=cv2.perspectiveTransform(np.float32([polygon]),plane.matrix)[0]
+        low,high=points.min(axis=0),points.max(axis=0)
+        other_height=max(1.,high[1]-low[1])
+        separation=abs((low[1]+high[1])/2.-plane.height/2.)
+        overlap=max(0.,min(original_right,high[0])-max(original_left,low[0]))
+        if (.55<=other_height/height<=1.65
+                and .5*min(height,other_height)<=separation<=2.2*max(height,other_height)
+                and overlap>=.5*min(original_right-original_left,high[0]-low[0])):
+            related.append((low[0]-l,high[0]-l))
+    if related:
+        block_padding=max(stroke+2,round(old_height*.12))
+        left=max(left,round(min(lx,min(x[0] for x in related))-block_padding))
+        right=min(right,round(max(rx,max(x[1] for x in related))+block_padding))
+    y0=max(0,t+ly-stroke-2)
+    y1=min(plane.height,t+by+stroke+2)
+    if y1<=y0:
+        return max(0,lx-margin),min(r-l,rx+margin)
+    band=plane.valid[y0:y1,l:r]
+    rgba=plane.original[y0:y1,l:r]
+    alpha=rgba[:,:,3]
+    rgb=rgba[:,:,:3].astype(np.float32)
+    ink=cv2.dilate(core,np.ones((2*max(1,stroke)+3,2*max(1,stroke)+3),np.uint8))>0
+    ink=ink[y0-t:y1-t]
+    # At an image edge, some rectified rows are outside the source even
+    # underneath the original caption. Measure horizontal clearance only
+    # on rows the original glyphs could actually occupy.
+    usable_rows=band[:,lx:rx].mean(axis=1)>=.90
+    if usable_rows.any():
+        band=band[usable_rows]
+        alpha=alpha[usable_rows]
+        rgb=rgb[usable_rows]
+        ink=ink[usable_rows]
+    safe=band.mean(axis=0)>=.96
+    # Floating captions may expand into empty alpha, but not across a
+    # neighbouring illustration that was originally outside the text.
+    bl=max(0,min(r-l,plane.base_left-l))
+    br=max(0,min(r-l,plane.base_right-l))
+    reference=alpha[:,max(bl,lx):min(br,rx)]
+    if reference.size:
+        occupied=(alpha>70).mean(axis=0)
+        left_edge=max(0,lx-stroke-2)
+        right_edge=min(r-l,rx+stroke+2)
+        if float(np.mean(reference<24))>.45:
+            safe[:left_edge]&=occupied[:left_edge]<.45
+            safe[right_edge:]&=occupied[right_edge:]<.45
+        elif float(np.mean(reference>200))>.85:
+            # A caption printed on an opaque sticker panel should not
+            # protrude into the transparent space outside that panel.
+            safe[:left_edge]&=occupied[:left_edge]>=.85
+            safe[right_edge:]&=occupied[right_edge:]>=.85
+            # An opaque card or coloured sign can be surrounded by opaque
+            # artwork. A dominant, low-variation surface behind the old
+            # glyphs supplies a stronger boundary than image alpha alone.
+            region=slice(lx,rx)
+            background=(~ink[:,region])&band[:,region]&(alpha[:,region]>180)
+            samples=rgb[:,region][background]
+            if len(samples)>=30:
+                center=np.median(samples,axis=0)
+                spread=np.linalg.norm(samples-center,axis=1)
+                if float(np.mean(spread<35))>=.75 and float(np.median(spread))<=20:
+                    matching=(np.linalg.norm(rgb-center,axis=2)<60)&band&(alpha>140)
+                    support=matching.mean(axis=0)
+                    safe[:left_edge]&=support[:left_edge]>=.65
+                    safe[right_edge:]&=support[right_edge:]>=.65
+    # Follow the safe columns outward from the original caption. Do not
+    # jump across a blocked column onto distant free space.
+    for x in range(max(0,lx-1),left-1,-1):
+        if not safe[x]:
+            left=x+1
+            break
+    for x in range(min(r-l,rx),right):
+        if not safe[x]:
+            right=x
+            break
+    # Leave space for the outline at the newly available edge.
+    gutter=max(2,stroke+1)
+    return min(lx,left+gutter),max(rx,right-gutter)
+
+
+def proportional_fallback_style(plane,style):
+    # The previous verified proportional whole-row layout remains a safe
+    # fallback for a long caption whose height-first candidates cannot be read.
+    width,color=_outline_legacy(plane,style['mask'],style['fill'])
+    return dict(style,stroke=width,outline=color,proportional_fallback=True)
+
+
 def _scaled_outline_width(stroke, fit_scale):
     """Retain a visible contour without over-weighting a much smaller row."""
     if not stroke:
@@ -855,6 +1211,7 @@ def render_span(plane, current, style, start, end, replacement):
         return None
     l,t,r,b=box
     whole_row=start==0 and end==len(plane.line['text'])
+    height_first=whole_row and not style.get('proportional_fallback',False)
     # Move the lexical boundary to a nearby valley between actual glyphs.
     # CTC boxes describe time steps, so their midpoint alone can clip the
     # adjacent letter when text is tightly condensed.
@@ -1040,28 +1397,62 @@ def render_span(plane, current, style, start, end, replacement):
     scale=min(scale,old_h/max(1,old_shape.shape[0])*1.10)
     natural=old_w*new_shape.shape[1]/max(1,old_shape.shape[1])
     stroke=style['stroke']
-    # The complete row is one typographic unit. Its measured source width
-    # and point size determine the new line's natural proportions. Longer
-    # phrases first use the detector padding and then scale both axes
-    # together; the same inter-letter spacing and weight apply to all words.
-    margin=min(plane.pad,max(2,round(old_h*.12))) if whole_row else 0
-    left_limit=max(0,lx-margin)
-    right_limit=min(r-l,rx+margin)
-    available=max(3,right_limit-left_limit)
-    fit_scale=min(1.,available/max(1,natural)) if whole_row else 1.
-    initial_height=new_shape.shape[0]*scale
+    # Keep source point size and baseline. When the complete phrase grows,
+    # use safe horizontal room before considering any scale reduction.
     if whole_row:
-        fit_scale=min(fit_scale,(b-t)/max(1,initial_height))
+        left_limit,right_limit=_line_room(plane,(l,t,r,b),(lx,ly,rx,by),core,stroke)
+    else:
+        left_limit,right_limit=lx,rx
+    available=max(3,right_limit-left_limit)
+    initial_height=new_shape.shape[0]*scale
+    if height_first:
+        # Trust a calibrated point size when several letters agree. Without
+        # that evidence (e.g. OCR aliases), bound the visible height to the
+        # measured source glyphs rather than guessing a new cap height.
+        desired=min(initial_height,old_h*1.05)
+        if layout is None:
+            desired=max(desired,old_h*.90)
+        if initial_height>0:
+            height_correction=desired/initial_height
+            scale*=height_correction
+            natural*=height_correction
+            initial_height=desired
+    if height_first and any(plane.horizontal_padding):
+        # Prefer the source row's center to shifting a long replacement
+        # toward the artwork. Use moderate uniform horizontal fitting
+        # when symmetric room can still preserve the source point size.
+        midpoint=(lx+rx)/2.
+        symmetric=int(2*min(midpoint-left_limit,right_limit-midpoint))
+        if max(old_w,natural*.78)<=symmetric<available:
+            left_limit=max(left_limit,round(midpoint-symmetric/2.))
+            right_limit=min(right_limit,left_limit+symmetric)
+            available=max(3,right_limit-left_limit)
+    fit_scale=1.
+    if height_first:
+        # A modest uniform width adjustment is applied to the entire row,
+        # not just the substituted word. Only a major width shortage
+        # makes reducing the source text height necessary.
+        min_horizontal_ratio=.78
+        fit_scale=min(1.,(b-t)/max(1,initial_height),
+                      available/max(1,natural*min_horizontal_ratio))
+    elif whole_row:
+        fit_scale=min(1.,(b-t)/max(1,initial_height),available/max(1,natural))
     target_w=max(3,min(available,round(natural*fit_scale)))
     target_h=max(1,min(b-t,round(initial_height*fit_scale)))
     if whole_row:
         stroke=_scaled_outline_width(style['stroke'],fit_scale)
-    # Center the new row in the old ink area. Keep the original baseline
-    # when no reduction is needed; uniform scaling keeps the glyph aspect.
     x=max(left_limit,min(right_limit-target_w,round((lx+rx-target_w)/2)))
     baseline=layout['baseline']-t if layout else by-old_bbox[3]*scale
     effective_scale=scale*fit_scale
-    y=max(0,min(b-t-target_h,round(baseline+new_bbox[1]*effective_scale)))
+    y=round(baseline+new_bbox[1]*effective_scale)
+    # OCR aliases, descenders and decorative faces may distort a glyph-based
+    # baseline estimate. Bound the displacement of the actual ink center.
+    if height_first:
+        source_center=(ly+by)/2.
+        drift=max(2.,old_h*.06)
+        center=np.clip(y+target_h/2.,source_center-drift,source_center+drift)
+        y=round(center-target_h/2.)
+    y=max(0,min(b-t-target_h,y))
     valid_rows=np.where(np.mean(plane.valid[t:b,l+x:l+x+target_w],axis=1)>.96)[0]
     if len(valid_rows):
         row_height=int(valid_rows[-1]-valid_rows[0]+1)
@@ -1073,9 +1464,15 @@ def render_span(plane, current, style, start, end, replacement):
             effective_scale*=uniform
             stroke=_scaled_outline_width(style['stroke'],fit_scale)
             x=max(left_limit,min(right_limit-target_w,round((lx+rx-target_w)/2)))
+            y=round(baseline+new_bbox[1]*effective_scale)
+            if height_first:
+                center=np.clip(y+target_h/2.,source_center-drift,source_center+drift)
+                y=round(center-target_h/2.)
         else:
             target_h=max(1,min(target_h,row_height))
         y=max(int(valid_rows[0]),min(y,max(int(valid_rows[0]),int(valid_rows[-1])+1-target_h)))
+    elif whole_row and any(plane.horizontal_padding):
+        return None
     target_h=max(1,min(target_h,b-t-y))
     if target_h<4:
         return None
@@ -1108,6 +1505,16 @@ def render_span(plane, current, style, start, end, replacement):
                     whole_row=whole_row,fit_scale=round(fit_scale,3),rendered_stroke=stroke,
                     weight_delta_px=round(weight_delta,3),weight_references=style.get('weight_references',0))
     evidence['plane_span']=[int(l),int(t),int(r),int(b)]
-    evidence['plane_new_ink']=[int(l+x),int(t+y),int(l+x+target_w),int(t+y+target_h)]
+    actual_ink=tight(layer)
+    new_coords=actual_ink[1] if actual_ink is not None else (x,y,x+target_w,y+target_h)
+    nl,nt,nr,nb=new_coords
+    evidence['plane_new_ink']=[int(l+nl),int(t+nt),int(l+nr),int(t+nb)]
+    evidence['plane_source_ink']=[int(l+lx),int(t+ly),int(l+rx),int(t+by)]
+    evidence['height_ratio']=round((nb-nt)/max(1,old_h),3)
+    evidence['height_fit_scale']=round(fit_scale,3)
+    evidence['render_layout']='height_first' if height_first else 'proportional_fallback' if whole_row else 'span'
+    evidence['horizontal_scale']=round(target_w/max(1,natural*fit_scale),3)
+    evidence['ink_center_shift_px']=round((nt+nb-ly-by)/2.,2)
+    evidence['horizontal_padding']=list(plane.horizontal_padding)
     return proposed,evidence
 

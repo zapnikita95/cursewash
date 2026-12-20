@@ -62,10 +62,94 @@ class LineStyleTests(unittest.TestCase):
         output, evidence = result
         self.assertTrue(evidence['whole_row'])
         self.assertLess(evidence['fit_scale'], 1.0)
-        self.assertAlmostEqual(evidence['width_ratio'], evidence['fit_scale'], delta=.03)
+        self.assertAlmostEqual(evidence['width_ratio'],
+                               evidence['fit_scale']*evidence['horizontal_scale'], delta=.03)
+        self.assertGreaterEqual(evidence['fit_scale'], evidence['width_ratio'])
         self.assertGreater(evidence['rendered_stroke'], 0)
         self.assertGreater(evidence['weight_references'], 0)
         self.assertEqual(output.size, source.size)
+
+    def test_longer_caption_expands_and_keeps_original_height(self):
+        from line_style import expand_line_for_text
+        source,line=caption()
+        plane=LinePlane(source,line)
+        style=infer_style(plane)
+        phrase='ВОТ ЭТО ДА?'
+        extended,profile=expand_line_for_text(plane,style,phrase)
+        self.assertGreater(extended.width,plane.width)
+        rendered=render_span(extended,source,profile,0,len(line['text']),phrase)
+        self.assertIsNotNone(rendered)
+        out,evidence=rendered
+        self.assertGreaterEqual(evidence['height_fit_scale'],.9)
+        self.assertGreaterEqual(evidence['height_ratio'],.82)
+        self.assertLessEqual(abs(evidence['ink_center_shift_px']),5)
+        self.assertEqual(out.size,source.size)
+        l,t,r,b=evidence['box']
+        changes=np.any(np.asarray(source)!=np.asarray(out),axis=2)
+        changes[t:b,l:r]=False
+        self.assertFalse(changes.any())
+
+    def test_caption_at_upper_edge_can_expand_horizontally(self):
+        from line_style import expand_line_for_text
+        source,line=caption()
+        l,t,r,b=line['box']
+        crop_top=t+1
+        source=source.crop((0,crop_top,source.width,source.height))
+        def translated(box):
+            return [box[0],max(0,box[1]-crop_top),box[2],max(1,box[3]-crop_top)]
+        line=dict(line,box=translated(line['box']),
+                  polygon=[[l,0],[r,0],[r,b-crop_top],[l,b-crop_top]],
+                  chars=[dict(c,box=translated(c['box'])) for c in line['chars']],
+                  words=[dict(w,box=translated(w['box'])) for w in line['words']])
+        plane=LinePlane(source,line)
+        style=infer_style(plane)
+        phrase='ВОТ ЭТО ДА?'
+        extended,profile=expand_line_for_text(plane,style,phrase)
+        result=render_span(extended,source,profile,0,len(line['text']),phrase)
+        self.assertIsNotNone(result)
+        _,evidence=result
+        self.assertGreaterEqual(evidence['height_fit_scale'],.9)
+        self.assertGreaterEqual(evidence['height_ratio'],.82)
+
+    def test_expanded_caption_stays_on_opaque_sticker_panel(self):
+        from line_style import expand_line_for_text
+        foreground,line=caption()
+        source=Image.new('RGBA',foreground.size)
+        ImageDraw.Draw(source).rectangle((35,0,290,179),fill=(160,170,180,255))
+        source=Image.alpha_composite(source,foreground)
+        plane=LinePlane(source,line)
+        style=infer_style(plane)
+        phrase='ВОТ ЭТО ДА?'
+        expanded,profile=expand_line_for_text(plane,style,phrase)
+        result=render_span(expanded,source,profile,0,len(line['text']),phrase)
+        self.assertIsNotNone(result)
+        output,evidence=result
+        alpha=np.asarray(output)[:,:,3]
+        original_alpha=np.asarray(source)[:,:,3]
+        self.assertTrue(np.array_equal(alpha[:,:35],original_alpha[:,:35]))
+        self.assertTrue(np.array_equal(alpha[:,291:],original_alpha[:,291:]))
+        self.assertGreaterEqual(evidence['height_fit_scale'],.8)
+
+    def test_expanded_caption_stays_inside_flat_opaque_card(self):
+        from PIL import ImageOps
+        from line_style import expand_line_for_text
+        foreground,line=caption()
+        dark=ImageOps.invert(foreground.convert('RGB')).convert('RGBA')
+        dark.putalpha(foreground.getchannel('A'))
+        source=Image.new('RGBA',foreground.size,(35,73,170,255))
+        ImageDraw.Draw(source).rectangle((42,40,290,130),fill=(255,255,255,255))
+        source=Image.alpha_composite(source,dark)
+        plane=LinePlane(source,line)
+        style=infer_style(plane)
+        phrase='ВОТ ЭТО ДА?'
+        expanded,profile=expand_line_for_text(plane,style,phrase)
+        result=render_span(expanded,source,profile,0,len(line['text']),phrase)
+        self.assertIsNotNone(result)
+        output,evidence=result
+        changed=np.any(np.asarray(output)!=np.asarray(source),axis=2)
+        changed[40:131,42:291]=False
+        self.assertFalse(changed.any())
+        self.assertGreaterEqual(evidence['height_fit_scale'],.85)
 
     def test_outline_rounding_preserves_contrast_without_overweighting_small_rows(self):
         from line_style import _scaled_outline_width
@@ -117,7 +201,8 @@ class LineStyleTests(unittest.TestCase):
             {'start': 4, 'end': 9, 'replacement': 'ВООБЩЕ', 'targets': [target]}]}
         style = {'font': 'arial.ttf', 'score': .9, 'uppercase': True}
         evidence = {'box': [1, 2, 140, 38]}
-        with patch('line_image_pipeline.render_span', return_value=(source, evidence)) as render, \
+        with patch('line_image_pipeline.expand_line_for_text', return_value=(plane, style)), \
+                patch('line_image_pipeline.render_span', return_value=(source, evidence)) as render, \
                 patch('line_image_pipeline._verify_line', return_value=(True, [])) as verify:
             _, rendered, _, reason = _render_line(plane, source, style, plan, lambda *_: None)
         render.assert_called_once_with(plane, source, style, 0, len(text), 'КТО ВООБЩЕ?!')
@@ -137,12 +222,38 @@ class LineStyleTests(unittest.TestCase):
         plan = {'expected': 'ТЫ ЧОКНУТЫЙ?', 'edits': [
             {'start': 3, 'end': len(text)-1, 'replacement': 'ЧОКНУТЫЙ', 'targets': []}]}
         style = {'font': 'arial.ttf', 'score': .9}
-        with patch('line_image_pipeline.render_span', return_value=None) as render:
+        legacy = dict(style, proportional_fallback=True)
+        with patch('line_image_pipeline.expand_line_for_text', return_value=(plane, style)), \
+                patch('line_image_pipeline.proportional_fallback_style', return_value=legacy), \
+                patch('line_image_pipeline.render_span', return_value=None) as render:
             result, rendered, _, reason = _render_line(plane, source, style, plan, lambda *_: None)
-        render.assert_called_once_with(plane, source, style, 0, len(text), 'ТЫ ЧОКНУТЫЙ?')
+        self.assertEqual(render.call_count,2)
+        self.assertEqual(render.call_args_list[0].args, (plane, source, style, 0, len(text), 'ТЫ ЧОКНУТЫЙ?'))
+        self.assertEqual(render.call_args_list[1].args, (plane, source, legacy, 0, len(text), 'ТЫ ЧОКНУТЫЙ?'))
         self.assertIs(result, source)
         self.assertEqual(rendered, [])
         self.assertEqual(reason, 'render_hold')
+
+    def test_proportional_fallback_retries_complete_expected_row(self):
+        from types import SimpleNamespace
+        from line_image_pipeline import _render_line
+        source=Image.new('RGBA',(160,80))
+        text='ТЫ ЕБАНУТЫЙ?'
+        plane=SimpleNamespace(line={'text':text,'box':[0,0,150,40],'words':[]})
+        plan={'expected':'ТЫ ЧОКНУТЫЙ?','edits':[
+            {'start':3,'end':len(text)-1,'replacement':'ЧОКНУТЫЙ','targets':[]}]}
+        style={'font':'arial.ttf','score':.9}
+        legacy=dict(style,proportional_fallback=True)
+        evidence={'box':[0,0,150,40]}
+        with patch('line_image_pipeline.expand_line_for_text',return_value=(plane,style)), \
+                patch('line_image_pipeline.proportional_fallback_style',return_value=legacy), \
+                patch('line_image_pipeline.render_span',return_value=(source,evidence)) as render, \
+                patch('line_image_pipeline._verify_line',side_effect=[(False,[]),(True,[])]):
+            _,rendered,_,reason=_render_line(plane,source,style,plan,lambda *_:None)
+        self.assertIsNone(reason)
+        self.assertEqual(render.call_count,2)
+        self.assertEqual(render.call_args.args,(plane,source,legacy,0,len(text),'ТЫ ЧОКНУТЫЙ?'))
+        self.assertEqual(rendered[0][1]['render_scope'],'line')
 
     @unittest.skipUnless(is_available(),'Local OCR models not installed')
     def test_normal_rewrite_and_blur_both_process_source(self):
