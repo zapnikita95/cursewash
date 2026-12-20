@@ -1,0 +1,128 @@
+[
+  {
+    "family": "oswald",
+    "file": "Oswald[wght].ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/oswald/Oswald%5Bwght%5D.ttf",
+    "sha256": "5b38c246e255a12f5712d640d56bcced0472466fc68983d2d0410ec0457c2817"
+  },
+  {
+    "family": "lobster",
+    "file": "Lobster-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/lobster/Lobster-Regular.ttf",
+    "sha256": "d6568e697fd50cedc0be04d8aae4127fe95add607e7bff954ca88604be80c205"
+  },
+  {
+    "family": "marckscript",
+    "file": "MarckScript-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/marckscript/MarckScript-Regular.ttf",
+    "sha256": "504de8cc6f919163bc9afb67b9bc208d258230c5e8d00cb82ec52474f9fafc3b"
+  },
+  {
+    "family": "russoone",
+    "file": "RussoOne-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/russoone/RussoOne-Regular.ttf",
+    "sha256": "bc0abcc660bd8b7ad3000ecb2898a27c58a29a50f7ec81652fa12e75148d09df"
+  },
+  {
+    "family": "caveat",
+    "file": "Caveat[wght].ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf",
+    "sha256": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988"
+  },
+  {
+    "family": "badscript",
+    "file": "BadScript-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/badscript/BadScript-Regular.ttf",
+    "sha256": "40ec737eee65ec4efbc24ae636fa31d7d84d1ccca83ab54cd555edb72cb3eaf0"
+  },
+  {
+    "family": "pacifico",
+    "file": "Pacifico-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/pacifico/Pacifico-Regular.ttf",
+    "sha256": "5b6c0d5334a7bf77dea52b975c5a0c408878c0f7115ed5b6fb151f634b7bf701"
+  },
+  {
+    "family": "ptsansnarrow",
+    "file": "PT_Sans-Narrow-Web-Bold.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/ptsansnarrow/PT_Sans-Narrow-Web-Bold.ttf",
+    "sha256": "e69d83bcf5bd647892b4e2b22f5098dabd55c989413513197722fc156fb9f00e"
+  },
+  {
+    "family": "ptsansnarrow",
+    "file": "PT_Sans-Narrow-Web-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/ptsansnarrow/PT_Sans-Narrow-Web-Regular.ttf",
+    "sha256": "4102edda03059163771869d258df54ac8563c408fa6e9ef75b2ddc85eabea6f4"
+  },
+  {
+    "family": "lora",
+    "file": "Lora-Italic[wght].ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/lora/Lora-Italic%5Bwght%5D.ttf",
+    "sha256": "22d8d8854b53807aa664ca34f2031a9ed57a1d0dea296b8b96cdd3aad937a2b3"
+  },
+  {
+    "family": "cormorantinfant",
+    "file": "CormorantInfant-Italic[wght].ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/cormorantinfant/CormorantInfant-Italic%5Bwght%5D.ttf",
+    "sha256": "d5f81edef82cf31c093d057709e1bfb42aa776aacf78651b14f9817c2decb251"
+  },
+  {
+    "family": "playfairdisplay",
+    "file": "PlayfairDisplay-Italic[wght].ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/playfairdisplay/PlayfairDisplay-Italic%5Bwght%5D.ttf",
+    "sha256": "a5e26dc5e2e77fb2803a0bf02fd4f81ee136ec8dea863ccdb0c59a263b21378b"
+  },
+  {
+    "family": "pattaya",
+    "file": "Pattaya-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/pattaya/Pattaya-Regular.ttf",
+    "sha256": "02b77f7f5b52e718a91230c8ea153bfe746e1d748dabded4e41d7e6765fa9889"
+  },
+  {
+    "family": "balsamiqsans",
+    "file": "BalsamiqSans-BoldItalic.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/balsamiqsans/BalsamiqSans-BoldItalic.ttf",
+    "sha256": "4999588a66defbf39e718b3edb0b965b932157bd8d1321130de06bec0cdccc75"
+  },
+  {
+    "family": "balsamiqsans",
+    "file": "BalsamiqSans-Bold.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/balsamiqsans/BalsamiqSans-Bold.ttf",
+    "sha256": "a3302bd8424e6a37704eb5e20d5c5a3a2fd80feaf57e48a19d261f8e0c583621"
+  },
+  {
+    "family": "bebasneue",
+    "file": "BebasNeue-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/bebasneue/BebasNeue-Regular.ttf",
+    "sha256": "08e4623805102d819f58601e46e345648846075e363b2ceb23313c2d1c83ec73"
+  },
+  {
+    "family": "robotocondensed",
+    "file": "RobotoCondensed-Italic[wght].ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/robotocondensed/RobotoCondensed-Italic%5Bwght%5D.ttf",
+    "sha256": "78f643b1923008b00dfc9b371a2ecd4d80a017722925f1a3fac9940be56d1b7d"
+  },
+  {
+    "family": "rubik",
+    "file": "Rubik-Italic[wght].ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/rubik/Rubik-Italic%5Bwght%5D.ttf",
+    "sha256": "08c6c4018a5ada8b517407b46897e46cf6ebb106853fbd3e89addb51d3b59c62"
+  }
+]

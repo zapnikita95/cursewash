@@ -103,7 +103,22 @@ def _render_rotated_candidate(original,current,candidate,replacement,*,source_pr
  except (KeyError,ValueError,TypeError,OSError,OverflowError):return None,False
 
 
-def censor_and_rewrite(source,destination,*,censor_fn=censor_image,cloud_vision=False,cloud_allowed=None,progress=None,proposal_cache=None,diagnostic=None):
+def censor_and_rewrite(source,destination,*,censor_fn=censor_image,cloud_vision=False,cloud_allowed=None,progress=None,proposal_cache=None,diagnostic=None,line_aware=False):
+ """Use the line-aware static route; retain the exhaustive OCR fallback."""
+ if censor_fn is censor_image or line_aware:
+  try:
+   from line_image_pipeline import process_line_image
+  except ImportError:
+   if diagnostic:diagnostic({'stage':'line_ocr','outcome':'legacy_fallback','reason':'dependency_unavailable'})
+  else:
+   result=process_line_image(source,destination,progress=progress,proposal_cache=proposal_cache,diagnostic=diagnostic,
+    cloud_vision=cloud_vision,cloud_allowed=cloud_allowed)
+   if result is not None:return result
+ return _legacy_censor_and_rewrite(source,destination,censor_fn=censor_fn,cloud_vision=cloud_vision,
+  cloud_allowed=cloud_allowed,progress=progress,proposal_cache=proposal_cache,diagnostic=diagnostic)
+
+
+def _legacy_censor_and_rewrite(source,destination,*,censor_fn=censor_image,cloud_vision=False,cloud_allowed=None,progress=None,proposal_cache=None,diagnostic=None):
  """Produce baseline first, then replace only independently approved words."""
  source=Path(source);destination=Path(destination)
  started=time.monotonic()

@@ -672,7 +672,16 @@ def _rewrite_punctuation_hint(target, words, scale, pad):
     return ''
 
 
-def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud_vision=False, cloud_allowed=None, collect_rewrite=False) -> dict:
+def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud_vision=False, cloud_allowed=None, collect_rewrite=False, line_aware=False) -> dict:
+    if line_aware and ocr is None and not collect_rewrite:
+        try:
+            from line_image_pipeline import process_line_image
+        except ImportError:
+            pass
+        else:
+            report=process_line_image(source,destination,cloud_vision=cloud_vision,
+                                      cloud_allowed=cloud_allowed,replace_words=False)
+            if report is not None:return report
     source, destination = Path(source), Path(destination)
     if source.resolve() == destination.resolve():
         raise ValueError('Output must differ from the original image.')

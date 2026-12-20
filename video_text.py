@@ -43,7 +43,7 @@ def censor_video_text(source,destination,*,frame_censor=censor_image,progress=No
                 if frame.pts is None or seen>=count:raise RuntimeError('Не удалось сохранить время кадра')
                 frame.to_image().save(srcframe)
                 if dstframe.exists():dstframe.unlink()
-                result=frame_censor(srcframe,dstframe)
+                result=frame_censor(srcframe,dstframe,line_aware=True) if frame_censor is censor_image else frame_censor(srcframe,dstframe)
                 if not dstframe.is_file():raise RuntimeError('Один из кадров не обработан')
                 found+=len(result.get('censored',[]))
                 with Image.open(dstframe) as image: processed=av.VideoFrame.from_image(image.convert('RGB'))

@@ -2,9 +2,12 @@ Pillow>=10
 numpy>=1.26
 opencv-python>=4.8
 easyocr>=1.7
-pymorphy3>=2.0
-pymorphy3-dicts-ru
+pymorphy3==2.0.2
+pymorphy3-dicts-ru==2.4.417150.4580142
 requests>=2.31
 pyTelegramBotAPI>=4.15
 pywin32>=306; sys_platform == "win32"
 av>=12
+rapidocr==3.10.0
+onnxruntime>=1.18
+fonttools>=4.50

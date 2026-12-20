@@ -77,7 +77,12 @@ def _decode(source, directory):
     return sorted(directory.glob('*.png'))
 
 def _censor_frame(source, destination, frame_censor):
-    report = frame_censor(source, destination)
+    if frame_censor is censor_image:
+        import inspect
+        kwargs={'line_aware':True} if 'line_aware' in inspect.signature(frame_censor).parameters else {}
+        report=frame_censor(source,destination,**kwargs)
+    else:
+        report=frame_censor(source,destination)
     if frame_censor is not censor_image:
         return report
     # Transparent WebM frames often have a small sticker in a large empty
@@ -199,7 +204,7 @@ def make_rewrite_frame_censor(progress=None,diagnostic=None):
             destination.write_bytes(data);result=copy.deepcopy(report)
             result['source']=str(source);result['output']=str(destination)
             return result
-        result=censor_and_rewrite(source,destination,censor_fn=censor_frame_baseline,
+        result=censor_and_rewrite(source,destination,censor_fn=censor_frame_baseline,line_aware=True,
                                   proposal_cache=proposal_cache,progress=progress,**({'diagnostic':trace} if diagnostic else {}))
         diagnostics=result.get('rewrite_diagnostics',{})
         from rewrite_pipeline import unresolved_rewrite_count

@@ -101,7 +101,7 @@ def _known_checker():
  try:
   from functools import lru_cache
   known=_morph().word_is_known
-  common={'капец','ёпта','треш','трэш','фигня','движуха','люлей','люли','пофиг'}
+  common={'капец','ёпта','треш','трэш','фигня','движуха','люлей','люли','пофиг','пофиге'}
   return lambda word: word.casefold() in common or bool(re.fullmatch(r'офиг(?:ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|евал[аио]?|евали)',word,re.I)) or known(word)
  except (ImportError,RuntimeError,OSError):return None
 
@@ -161,9 +161,9 @@ def propose_rewrite(source, scene='', *, runner=run_local_model, timeout=90):
 
 def _agreement_mismatch(prefix, replacement):
  """Detect obvious adjective agreement conflicts; not a grammar proof."""
- m=re.search(r'([А-Яа-яЁё]+)\s+$',prefix)
+ m=re.search(r'([А-Яа-яЁё]+(?:[-‑–][А-Яа-яЁё]+)*)\s+$',prefix)
  if not m:return False
- morph=_morph();previous=morph.parse(m.group(1));parsed=morph.parse(replacement)
+ morph=_morph();previous=morph.parse(re.sub(r'[‑–]','-',m.group(1)));parsed=morph.parse(replacement)
  adjectives=[p for p in previous if p.tag.POS=='ADJF']
  nouns=[p for p in parsed if p.tag.POS=='NOUN']
  candidates=nouns or [p for p in parsed if p.tag.POS in ('ADJF','PRTF')]

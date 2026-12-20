@@ -23,7 +23,7 @@ class RussianProfanityTests(unittest.TestCase):
     def test_innocent_words(self):
         words = ['хлебать', 'хлеб', 'небо', 'колебания', 'теребить',
                  'потребитель', 'жеребенок', 'ребята', 'серебро',
-                 'Херсон', 'херувим', 'мандат', 'мандарин', 'сукно',
+                 'Херсон', 'херувим', 'мандат', 'мандарин', 'сукно', 'Чебурашка', 'подстрахуй', 'перестрахуй',
                  'сучок', 'хулиган', 'слова', 'привет', 'beautiful', 'страхует', 'страхую', 'гребля', 'жребий', 'истребил']
         for word in words:
             with self.subTest(word=word):
@@ -35,6 +35,10 @@ class RussianProfanityTests(unittest.TestCase):
             self.assertTrue(profanity_spans(word),word)
         for word in ('гребка','жеребка','хлебками','скребками','теребка'):
             self.assertFalse(is_profanity(word),word)
+
+    def test_colloquial_derivatives(self):
+        for word in ('мудачила', 'ёбобо', 'объебос', 'охреневшего', 'обосрака', 'ёпта'):
+            self.assertTrue(is_profanity(word), word)
 
     def test_ebnut_inflections_and_neutral_homographs(self):
         for word in ('ёбнешься','ёбнется','ёбнемся','ёбнет','ёбнули','съебнётся'):

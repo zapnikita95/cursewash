@@ -450,6 +450,28 @@ def _ordinary_verb_fallback(token,morph):
  word=token.casefold().replace('ё','е')
  reflexive=re.fullmatch(r'выебнул(ся|ась|ось|ись)',word)
  if reflexive:return {'ся':'покрасовался','ась':'покрасовалась','ось':'покрасовалось','ись':'покрасовались'}[reflexive.group(1)]
+ reflexive=re.fullmatch(r'(?:выебыва)(ться|юсь|ешься|ется|емся|етесь|ются|йся|йтесь|лся|лась|лось|лись)',word)
+ if reflexive:return 'выпендрива'+reflexive.group(1)
+ for stem,forms in (
+     (r'отъ?еб',{'ись':'отстань','итесь':'отстаньте','аться':'отстать'}),
+     (r'съ?еб',{'ался':'смылся','алась':'смылась','ались':'смылись','аться':'смыться','ись':'смойся'}),
+     (r'уеб',{'ался':'грохнулся','алась':'грохнулась','ались':'грохнулись','аться':'грохнуться'}),
+     (r'разъ?еб',{'ать':'разбить','ал':'разбил','ала':'разбила','ало':'разбило','али':'разбили',
+                  'ался':'разбился','алась':'разбилась','ались':'разбились','аться':'разбиться',
+                  'у':'разобью','ешь':'разобьёшь','ет':'разобьёт','ут':'разобьют','и':'разбей','ите':'разбейте'}),
+     (r'доп[ие]зд',{'ится':'договорится','ишься':'договоришься','ятся':'договорятся',
+                    'еться':'договориться','елся':'договорился','елась':'договорилась','елись':'договорились'}),
+     (r'п[ие]зд',{'еть':'болтать','и':'болтай','ите':'болтайте','ит':'болтает',
+                  'ишь':'болтаешь','ят':'болтают','ел':'болтал','ела':'болтала','ели':'болтали'}),
+     (r'поп[ие]зд',{'еть':'поболтать','и':'поболтай','ите':'поболтайте',
+                    'ел':'поболтал','ела':'поболтала','ели':'поболтали'}),
+     (r'нап[ие]зд',{'еть':'наврать','и':'наври','ите':'наврите',
+                    'ел':'наврал','ела':'наврала','ели':'наврали'}),
+     (r'ебаш',{'ить':'работать','ит':'работает','ишь':'работаешь','ат':'работают',
+               'у':'работаю','ил':'работал','ила':'работала','или':'работали'}),
+ ):
+  match=re.fullmatch(stem+r'(.*)',word)
+  if match and match.group(1) in forms:return forms[match.group(1)]
  if word=='съебнется':return 'смоется'
  if word=='спизжу':return 'украду'
  if word=='ебошит':return 'работает'
@@ -639,6 +661,69 @@ def _contextual_fallback(source,token,start,morph):
  if word in {'хуй','хер','хрен'} and after=='с':return 'фиг'
  if word=='еб' and bare:return 'блин'
  if word=='ебись':return 'разбирайся'
+ if word=='заебись':return 'отлично'
+ if word in {'епта','епт'}:return 'ё-моё'
+ if word=='нихуя' and after=='себе':return 'ничего'
+ if word=='ебнуться' and bare:return 'офигеть'
+ if word=='пиздить' and before in {'надо','хватит','прекрати','перестань'}:return 'врать'
+ if word=='нахуя':return 'зачем'
+ if word=='нехуй':return 'нечего'
+ if word=='ебка' and after in {'нереальная','жесткая','жёсткая','лютая','сумасшедшая'}:return 'жесть'
+ if word=='ебка' and before in {'будет','будут','начнется','начнётся','ожидается'}:
+  if not re.search(r'\b(?:секс|постель|интим|партнер|партнёр)\w*\b',source,re.I):return 'жара'
+ if word=='херовенько':return 'плоховато'
+ if word in {'ебало','ебальник'}:
+  if before in {'ты','вы','слышь','эй'}:return 'наглец'
+  if re.search(r'\b(?:завали|закрой|запаяй|заткни)\b',prefix,re.I):return 'рот'
+  return 'лицо'
+ if before in {'не','хватит','перестань','прекрати'} and re.fullmatch(r'п[ие]зд(?:и|ите|еть|ишь|ит)',word):
+  return {'и':'ври','ите':'врите','еть':'врать','ишь':'врёшь','ит':'врёт'}[word[4:]]
+ if word=='попизди' and (before=='ну' or after in {'мне','нам','тут'}):return 'рассказывай'
+ missed=re.fullmatch(r'проебал([аои]?)',word)
+ if missed and after in {'будильник','звонок','урок','пару','встречу','поезд','рейс','экзамен'}:
+  if after=='будильник' or re.search(r'\b(?:уснул|уснула|спал|спала)\b',prefix,re.I):
+   return 'проспал'+missed.group(1)
+  return 'пропустил'+missed.group(1)
+ if word.startswith('ебаш') and re.match(r'^\W*по\s+',suffix,re.I):
+  suffix_forms={'ить':'стучать','ит':'стучит','ишь':'стучишь','ат':'стучат','у':'стучу',
+                'ил':'стучал','ила':'стучала','или':'стучали','и':'стучи','ите':'стучите'}
+  if word[4:] in suffix_forms:return suffix_forms[word[4:]]
+ if word=='ебобо':return 'чокнутый'
+ if word=='пиздохлоп':return 'балабол'
+ if word=='объебос':return 'провал'
+ if word=='обосрака':return 'растяпа'
+ if word=='ебанашка':return 'чудачка'
+ if word=='ебанат':return 'чудак'
+ if word=='мудачила':return 'болван'
+ if word=='трепездон':return 'болтун'
+ if word=='однохуйственно':return 'одинаково'
+ if word=='похуе':return 'пофиге' if before else 'пофиг'
+ if word=='ахуе' and before=='в':return 'шоке'
+ if word=='разъебанность':return 'разбитость'
+ if word=='хуйня' or word=='херня' or word=='хуевина':return 'ерунда'
+ if word=='лять' and (not before or prefix.endswith(',')):return 'блин'
+ if re.fullmatch(r'ебанул(?:ся|ась|ось|ись)',word):
+  return 'свихнул'+word[6:]
+ if word.startswith('хуесос'):
+  noun=_inflected_like(morph,token,'мерзавец','NOUN')
+  if noun:return noun
+  if word=='хуесос':return 'мерзавец'
+ adjective=re.fullmatch(r'[ао]хуительн(ый|ая|ое|ые|ого|ой|ому|ым|ыми|ых|ую|ом)',word)
+ if adjective:
+  suffix={'ый':'ий','ая':'ая','ое':'ее','ые':'ие','ого':'его','ой':'ей','ому':'ему',
+          'ым':'им','ыми':'ими','ых':'их','ую':'ую','ом':'ем'}[adjective.group(1)]
+  return 'потрясающ'+suffix
+ for stem,lemma in (('хуев','паршивый'),('охуенн','отличный'),('ахуенн','отличный'),
+                    ('охуител','потрясающий'),('ахуител','потрясающий'),
+                    ('пиздоблядск','кошмарный')):
+  if word.startswith(stem):
+   if stem in {'охуенн','ахуенн'} and before in {'беспредельно','невероятно','нереально','безумно','очень'}:
+    lemma='крутой'
+   candidate=_inflected_like(morph,token,lemma,'ADJF')
+   if candidate:return candidate
+ if word.startswith('охрен'):
+  surprise=re.fullmatch(r'охрен(ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|евший|евшая|евшее|евшие|евшего|евшей|евшим|евших)',word)
+  if surprise:return 'обалд'+surprise.group(1)
  if word=='сукин':return 'поганый'
  # An exclamatory infinitive followed by a nominative personal pronoun
  # expresses surprise or emphasis. Object pronouns keep the literal reading.
@@ -652,10 +737,12 @@ def _contextual_fallback(source,token,start,morph):
   if re.fullmatch(r'(?:на|по|от|за)?ху[ий]',word):
    return {'нахуй':'к чёрту','нахуи':'к чёрту','похуй':'всё равно','похуи':'всё равно',
            'хуй':'фиг','хуи':'фиг'}.get(word)
- if word=='бля' or (word in {'блять','блядь'} and (prefix.endswith(', ') or suffix.lstrip().startswith((',', '!','?')) or before==word or after==word or before in {'чё','че','что','ну','да'})):return 'блин'
+ if word in {'бля','блять'} or (word=='блядь' and (prefix.endswith(', ') or suffix.lstrip().startswith((',', '!','?')) or before==word or after==word or before in {'чё','че','что','ну','да'})):return 'блин'
  if re.fullmatch(r'п[ие]зд(?:а|ец)',word):
   if after=='как':return 'капец'
   if before in {'мне','тебе','ему','ей','нам','вам','им','всем'}:return 'конец'
+  if word.endswith('дец') and before in {'это','просто','полный','полностью','совсем','такой'}:return 'кошмар'
+  if word.endswith('дец') and re.search(r'[—–-]\s*$',prefix):return 'конец'
  if re.fullmatch(r'нах[уе][ий]',word):
   motion={'идти','пойти','уйти','уходить','шагать','отправляться','ехать','поехать','уехать','катиться','валить','послать','посылать'}
   if before and any(p.normal_form in motion for p in morph.parse(before)):return 'прочь'
@@ -674,6 +761,8 @@ def _contextual_fallback(source,token,start,morph):
        return 'прочь'
   if before in {'кто','что','где','куда','какой','какая','какие','какое','чего','почему','когда','как','зачем'}:return 'вообще'
   if after in {'это','нужно','надо','зачем','тебе','вам','нам','мне','ему','ей'}:return 'зачем'
+  if after and before and any(p.tag.POS in {'ADVB','PRCL','VERB'} for p in morph.parse(after)):
+   if before in {'щас','сейчас','я','ты','он','она','мы','вы','они','да','ну'}:return 'вообще'
  if re.fullmatch(r'пох[уе][ий]',word):
   if after=='на':return 'плевать'
   if bare or before in {'мне','тебе','ему','ей','нам','вам','им','абсолютно','совсем','совершенно','полностью'}:return 'всё равно'

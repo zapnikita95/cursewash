@@ -13,7 +13,7 @@ STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 23
+PACK_PROCESSING_VERSION = 24
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')
@@ -455,9 +455,11 @@ def main(resume_pack=None):
                     print('rewrite summary:', json.dumps(diagnostics, ensure_ascii=True), flush=True)
                     trace({'stage':'job','outcome':'partial' if unresolved_rewrite_count(report) else 'complete',**diagnostics})
                 return report
+            import inspect
+            options={'line_aware':True} if 'line_aware' in inspect.signature(censor_image).parameters else {}
             if cloud_vision:
-                return censor_image(source, out, cloud_vision=True, cloud_allowed=lambda: cloud_enabled(user_id))
-            return censor_image(source, out)
+                return censor_image(source, out, cloud_vision=True, cloud_allowed=lambda: cloud_enabled(user_id),**options)
+            return censor_image(source, out,**options)
         except Exception as exc:
             if trace:trace({'stage':'job','outcome':'exception','error_type':type(exc).__name__})
             if cloud_vision:

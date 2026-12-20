@@ -1,0 +1,250 @@
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from PIL import Image
+
+import line_ocr as ocr
+from russian_profanity import is_profanity
+
+
+def polygon(x, y, width, height):
+    return [[x, y], [x+width, y], [x+width, y+height], [x, y+height]]
+
+
+def units(text, x=10, y=15, glyph_width=12):
+    boxes = []
+    for ch in text:
+        if ch.isspace():
+            x += 7
+            continue
+        boxes.append((ch, .95, polygon(x, y, glyph_width, 22)))
+        x += glyph_width
+    return boxes
+
+
+def sample(text, text_units=None, *, confidence=.95):
+    width = max(500, len(text)*14+20)
+    return ocr._make_line(text, polygon(8, 12, width-16, 32), confidence,
+                          units(text) if text_units is None else text_units,
+                          width, 300, 1, 1, 'fake')
+
+
+class LineOCRTest(unittest.TestCase):
+    def test_exact_word_offsets_and_character_boxes(self):
+        line = sample('В РОТ ЕГО ЕБАТЬ!')
+        self.assertEqual(line['text'], 'В РОТ ЕГО ЕБАТЬ!')
+        self.assertEqual([w['text'] for w in line['words']], ['В', 'РОТ', 'ЕГО', 'ЕБАТЬ'])
+        target = line['words'][-1]
+        self.assertEqual(line['text'][target['start']:target['end']], 'ЕБАТЬ')
+        self.assertEqual(target['normalized'], 'ебать')
+        self.assertTrue(target['profane'])
+        self.assertTrue(target['geometry_complete'])
+        self.assertTrue(all(not w['profane'] for w in line['words'][:-1]))
+        self.assertLessEqual(line['words'][-2]['box'][2], target['box'][0])
+        self.assertEqual(len([c for c in line['chars'] if c['start'] >= target['start']
+                              and c['end'] <= target['end']]), 5)
+
+    def test_multiple_terms_and_clean_neighbors(self):
+        line = sample('ЕСЛИ ТЫ ДОЛБОЁБОМ СЕБЯ СЧИТАЕШЬ ВСПОМНИ ЕБЛАНОВ')
+        self.assertEqual([w['text'] for w in line['words'] if w['profane']], ['ДОЛБОЁБОМ', 'ЕБЛАНОВ'])
+        self.assertTrue(line['geometry_complete'])
+
+    def test_ocr_fragmented_word_join_without_gluing_real_words(self):
+        for text, expected in [('В РОТ ЕГО ЕБ АТЬ', 'ЕБ АТЬ'), ('ВСПОМНИ ДОЛБО ЕБОМ', 'ДОЛБО ЕБОМ'),
+                               ('ИДИ НА ХУЙ', 'НА ХУЙ')]:
+            with self.subTest(text=text):
+                result = sample(text)
+                bad = [w for w in result['words'] if w['profane']]
+                self.assertEqual([w['text'] for w in bad], [expected])
+                self.assertEqual(result['text'][bad[0]['start']:bad[0]['end']], expected)
+        self.assertEqual([w['text'] for w in sample('БЛЯ ТЫ ВИДЕЛ')['words'] if w['profane']], ['БЛЯ'])
+        self.assertFalse(any(w['profane'] for w in sample('У ПОТРЕБ ЛЯТЬ')['words']))
+
+    def test_anchored_obfuscations(self):
+        for word in ('заибався','заїбався','заібався','заибался','заєбався', 'ИБАТЬ'):
+            with self.subTest(word=word):
+                self.assertTrue(sample(word)['words'][0]['profane'])
+                self.assertTrue(is_profanity(ocr.normalize_profanity(word)))
+        self.assertEqual(ocr.normalize_profanity('заибався :('), 'заебался :(')
+        for word in ('прибавка','сибирь','вибратор','хлебать','забирать','сибарит', 'употреблять'):
+            with self.subTest(word=word):
+                self.assertFalse(sample(word)['words'][0]['profane'])
+
+    def test_missing_spaces_preserve_neutral_words(self):
+        for text, expected, spaced in (
+                ('МНЕПОХУЙ','ПОХУЙ','МНЕ ПОХУЙ'),
+                ('ТЫЕБАНУТЫЙ','ЕБАНУТЫЙ','ТЫ ЕБАНУТЫЙ'),
+                ('ДАЖЕОНИОХУЕЛИ','ОХУЕЛИ','ДАЖЕ ОНИ ОХУЕЛИ'),
+                ('HYПOПИ3ДИ','ПOПИ3ДИ','HY ПOПИ3ДИ'),
+                ('Нампиздец','пиздец','Нам пиздец'),
+                ('Вампиздец','пиздец','Вам пиздец'),
+                ('ТЫХУЙ','ХУЙ','ТЫ ХУЙ'),
+                ('ЯБЛЯ','БЛЯ','Я БЛЯ'),
+                ('НАМРАЗЪЕБАЛИ','РАЗЪЕБАЛИ','НАМ РАЗЪЕБАЛИ'),
+                ('ХУЁВЫЙДЕНЬ','ХУЁВЫЙ','ХУЁВЫЙ ДЕНЬ'),
+                ('РАССКАЗБЫВАЛОГОПИЗДАБОЛА','ПИЗДАБОЛА','РАССКАЗ БЫВАЛОГО ПИЗДАБОЛА')):
+            with self.subTest(text=text):
+                line=sample(text,units(spaced))
+                self.assertEqual([w['text'] for w in line['words'] if w['profane']],[expected])
+                self.assertTrue(all(w['geometry_complete'] for w in line['words']))
+        for text in ('пиздабола','мудачила','ебанутый','пиздюлей','одновременно','однохуйственно',
+                     'нехуй','нихуя','разъебали','съебался','въебу','разъебанный'):
+            if text == 'одновременно':
+                self.assertFalse(any(w['profane'] for w in sample(text)['words']))
+                continue
+            self.assertEqual([w['text'] for w in sample(text)['words'] if w['profane']],[text])
+
+    def test_visual_aliases_and_explicit_masks(self):
+        for text in ('CYKA','6ля','ё6о60','НИЗДЕЦ','пuздец','хүй','ёnta','Бл*ть','ye6y'):
+            with self.subTest(text=text):
+                result=sample(text)
+                self.assertEqual([w['text'] for w in result['words'] if w['profane']],[text])
+        for text in ('Подстрахуй','Чебурашка','небо','YOUR','COCKTAIL'):
+            self.assertFalse(any(w['profane'] for w in sample(text)['words']),text)
+
+    def test_normalized_spelling_keeps_russian_letters(self):
+        for text in ('хуёвый','ебанутый','нахуй','хуйню','пиздюлей','выёбывайся'):
+            with self.subTest(text=text):
+                result=sample(text.upper())
+                self.assertEqual(result['words'][0]['normalized'],text)
+                self.assertTrue(result['words'][0]['profane'])
+
+    def test_contextual_geographical_titles_are_narrow(self):
+        for text in ('Тихуйский заповедник','Сухуйская область','Тихуйские острова',
+                     'Херсонский район','Чебоксарский округ'):
+            with self.subTest(text=text):
+                self.assertFalse(any(w['profane'] for w in sample(text)['words']))
+        for text in ('Тихуйский пацан','Тихуйский','ТИХУЙСКИЙ РАЙОН','Нахуйский район',
+                     'Похуйская область','Хуёвский заповедник','Пиздовский район',
+                     'Тихуйский, заповедник','Тихуйский пиздец'):
+            with self.subTest(text=text):
+                self.assertTrue(any(w['profane'] for w in sample(text)['words']))
+
+    def test_contextual_single_glyph_adjective_recovery(self):
+        for text,expected in (('Ёданый стыд','ёбаный'),('Ёданая погода','ёбаная'),
+                              ('Еданый кошмар','ебаный'),('Ты ёданый','ёбаный'),
+                              ('Ёданого дня','ёбаного')):
+            with self.subTest(text=text):
+                targets=[w for w in sample(text)['words'] if w['profane']]
+                self.assertEqual([w['normalized'] for w in targets],[expected])
+                self.assertEqual(targets[0]['contextual_correction'],'adjective_visual_root')
+                self.assertTrue(targets[0]['geometry_complete'])
+        for text in ('Ёданый','Ёданый ходить','перееданный пирог','заеданный завтрак',
+                     'съеденный хлеб','неданный ответ','Наданный адрес'):
+            with self.subTest(text=text):
+                self.assertFalse(any(w['profane'] for w in sample(text)['words']))
+        primary=sample('Ёданый',confidence=.80)
+        self.assertTrue(ocr._words(primary['text'],primary['chars'],primary['box'],'Ёбаный')[0]['profane'])
+
+    def test_two_recognizers_agree_on_complete_alias_despite_trailing_overlay(self):
+        primary = sample('заибавсяе6', confidence=.60)
+        alternate = sample('заибавсявь', confidence=.54)
+        merged = ocr._merge_recognizers([primary], [alternate])[0]
+        target = [w for w in merged['words'] if w['profane']]
+        self.assertEqual([w['text'] for w in target], ['заибався'])
+        self.assertEqual(target[0]['normalized'], 'заебался')
+        self.assertEqual(target[0]['end'], 8)
+        self.assertEqual(merged['words'][-1]['text'], 'е6')
+
+    def test_missing_glyph_geometry_never_crosses_adjacent_word(self):
+        line = sample('ТЫ УРОД', units('ТЫ УОД'))
+        self.assertFalse(line['geometry_complete'])
+        target = line['words'][-1]
+        self.assertIsNone(target['box'])
+        self.assertFalse(target['geometry_complete'])
+        sole = sample('МУДАК', units('МУАК'))
+        self.assertEqual(sole['words'][0]['box'], sole['box'])
+        self.assertTrue(sole['words'][0]['geometry_complete'])
+
+    def test_grouped_character_boxes_do_not_claim_exact_partial_geometry(self):
+        line = sample('ТЫ МУДАК', [('ТЫМУДАК', .9, polygon(10,15,145,22))])
+        self.assertTrue(all(ch['approximate'] for ch in line['chars']))
+        self.assertTrue(all(w['box'] is None for w in line['words']))
+        self.assertTrue(line['words'][1]['profane'])
+
+    def test_lines_do_not_shift_if_a_glyph_group_is_missing(self):
+        result = SimpleNamespace(txts=['ЧАЙ','МУДАК'], boxes=[polygon(0,0,120,26), polygon(0,80,150,26)],
+                                 scores=[.9,.9], word_results=[units('МУДАК',10,82)])
+        actual = ocr._read_result(result, 400,200)
+        self.assertEqual(actual[0]['text'], 'ЧАЙ')
+        self.assertTrue(all(ch['box'] is None for ch in actual[0]['chars']))
+        self.assertEqual(actual[1]['text'], 'МУДАК')
+        self.assertTrue(all(ch['box'][1] >= 80 for ch in actual[1]['chars']))
+
+    def test_detector_coordinates_rescale_to_source(self):
+        result = SimpleNamespace(txts=['МУДАК'], boxes=[polygon(20,30,160,40)], scores=[.9],
+                                 word_results=[units('МУДАК',24,32,glyph_width=20)])
+        line = ocr._read_result(result,200,120,2,2)[0]
+        self.assertEqual(line['box'], [10,15,90,35])
+        self.assertEqual(line['chars'][0]['box'], [12,16,22,27])
+
+    def test_confident_clean_line_does_not_run_second_recognizer(self):
+        im = Image.new('RGBA',(200,100),(255,255,255,0))
+        with patch.object(ocr,'_run',return_value=[sample('ПРИВЕТ', confidence=.95)]) as run:
+            result = ocr.recognize_lines(im)
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(result[0]['uncertain'])
+
+    def test_empty_primary_gets_rescaled_retry(self):
+        im = Image.new('RGB',(200,100),'white')
+        with patch.object(ocr,'_run',side_effect=[[],[sample('МУДАК')]]) as run:
+            result = ocr.recognize_lines(im)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args.kwargs['scale'],2.)
+        self.assertTrue(result[0]['words'][0]['profane'])
+
+    def test_independent_reader_recovers_uncertain_glyphs(self):
+        im=Image.new('RGB',(500,100),'white')
+        primary=sample('ФОБНА',confidence=.61)
+        l,t,r,b=primary['box']
+        row={'text':'ГОВНА','x':l,'y':t,'width':r-l,'height':b-t,'confidence':.99}
+        with patch.object(ocr,'_recognize_easy',return_value=[row]):
+            line=ocr._merge_easy([primary],im)[0]
+        self.assertEqual(line['text'],'ГОВНА')
+        self.assertEqual(line['engine'],'easyocr')
+        self.assertTrue(line['words'][0]['profane'])
+        self.assertTrue(line['words'][0]['geometry_complete'])
+        self.assertEqual([c['box'] for c in line['chars']],[c['box'] for c in primary['chars']])
+
+    def test_independent_reader_does_not_invent_coordinates(self):
+        im=Image.new('RGB',(500,100),'white')
+        row={'text':'ДА БЛЯТЬ','x':20,'y':20,'width':200,'height':50,'confidence':.99}
+        with patch.object(ocr,'_recognize_easy',return_value=[row]):
+            line=ocr._merge_easy([],im)[0]
+        self.assertTrue(line['uncertain'])
+        self.assertFalse(line['geometry_complete'])
+        self.assertIsNone(line['words'][-1]['box'])
+
+    def test_independent_reader_skip_high_confidence_clean_and_low_scored_guesses(self):
+        im=Image.new('RGB',(500,100),'white')
+        row={'text':'БЛЯТЬ','x':20,'y':20,'width':200,'height':50,'confidence':.42}
+        with patch.object(ocr,'_recognize_easy',return_value=[row]) as recognize:
+            self.assertTrue(ocr._merge_easy([sample('ПРИВЕТ',confidence=.99)],im))
+            self.assertEqual(recognize.call_count,0)
+            self.assertEqual(ocr._merge_easy([],im),[])
+            self.assertEqual(recognize.call_count,1)
+
+    def test_unavailable_models_are_typed_and_no_runtime_download(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'CURSEWASH_RAPIDOCR_MODEL_DIR':folder}):
+            self.assertFalse(ocr.is_available())
+            with self.assertRaises(ocr.LineOCRUnavailable):
+                ocr._model_path('cyrillic')
+
+    def test_rec_only_does_not_leave_detector_disabled(self):
+        im = Image.new('RGB', (250,90),'white')
+        rec = SimpleNamespace(txts=['ПРИВЕТ'], scores=[.95])
+        detection = SimpleNamespace(txts=['ПРИВЕТ'], scores=[.95],
+                                    boxes=[polygon(10,20,110,24)], word_results=[units('ПРИВЕТ',12,20)])
+        with patch.object(ocr,'_engine') as engine:
+            engine.return_value.side_effect = [rec, detection]
+            self.assertEqual(ocr.recognize_crop(im), ('ПРИВЕТ', .95))
+            self.assertEqual(ocr.recognize_lines(im)[0]['text'],'ПРИВЕТ')
+            self.assertFalse(engine.return_value.call_args_list[0].kwargs['use_det'])
+            self.assertTrue(engine.return_value.call_args_list[1].kwargs['use_det'])
+
+
+if __name__ == '__main__':
+    unittest.main()

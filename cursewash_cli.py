@@ -27,7 +27,7 @@ def main():
                 return 2
         else:
             from image_censor import censor_image
-            report = censor_image(args.source, args.destination)
+            report = censor_image(args.source, args.destination, line_aware=True)
             print(f"Detected regions: {len(report.get('censored', []))}")
     else:
         from audio_censor import censor_audio
