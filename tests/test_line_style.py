@@ -187,6 +187,32 @@ class LineStyleTests(unittest.TestCase):
             accepted,_=_verify_line(plane,source,plan)
         self.assertFalse(accepted)
 
+    def test_exact_low_confidence_read_requires_independent_confusable_glyph(self):
+        from line_image_pipeline import _verify_line
+        source,line=caption()
+        line['uncertain']=False
+        plan={'expected':'НУ ВЫ И ДУРАЛЕИ','edits':[{'start':0,'end':len(line['text']),
+                'replacement':'НУ ВЫ И ДУРАЛЕИ','targets':line['words']}]}
+        plane=LinePlane(source,line)
+        with patch('line_image_pipeline.recognize_crop',side_effect=[('НУ ВЫ И ДУРАЛЕИ',.55),('НУ ВЫ И ДУРАЛЕЙ',.90)]), \
+                patch('line_image_pipeline.tesseract_ocr',return_value=[]):
+            accepted,_=_verify_line(plane,source,plan)
+        self.assertTrue(accepted)
+        with patch('line_image_pipeline.recognize_crop',side_effect=[('НУ ВЫ И ДУРАЛЕЙ',.55),('НУ ВЫ И ДУРАЛЕЙ',.90)]), \
+                patch('line_image_pipeline.tesseract_ocr',return_value=[]):
+            accepted,_=_verify_line(plane,source,plan)
+        self.assertFalse(accepted)
+
+    def test_verified_style_reuse_respects_current_color(self):
+        source,line=caption()
+        original=infer_style(LinePlane(source,line))
+        previous={key:original[key] for key in ('font','score','fill','stroke')}
+        reused=infer_style(LinePlane(source,line),reuse=previous)
+        self.assertIsNotNone(reused)
+        self.assertEqual(reused['font'],original['font'])
+        previous['fill']=(10,200,40)
+        self.assertIsNone(infer_style(LinePlane(source,line),reuse=previous))
+
     def test_entire_affected_row_is_rendered_in_one_call(self):
         from types import SimpleNamespace
         from line_image_pipeline import _render_line

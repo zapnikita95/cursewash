@@ -33,6 +33,46 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_contextual_fused_boundaries_require_linguistic_evidence(self):
+        from line_semantic import plan_edits
+        for original,expected in (
+                ('ЕБУЧИЙДОЖДЬ','ДУРАЦКИЙ ДОЖДЬ'),
+                ('Что захеровина','Что за дрянь'),
+                ('ну вый долбаёбы','ну вы и дуралеи')):
+            with self.subTest(original=original):
+                planned=plan_edits([sample(original)],allow_model=False)[0]
+                self.assertEqual(planned['expected'],expected)
+                self.assertFalse(planned['unresolved'])
+        self.assertTrue(ocr._suspicious(sample('В рот это едал',confidence=.94)))
+        self.assertFalse(any(w['profane'] for w in sample('едал суп')['words']))
+        self.assertFalse(ocr._suspicious(sample('едал суп',confidence=.95)))
+        self.assertFalse(any(w['profane'] for w in sample('Что за книга')['words']))
+
+    def test_complete_profane_inflection_is_not_split_into_dictionary_tail(self):
+        for original in ('ОХУИТЕЛЬНЫЙ ПЛАН','АХУИТЕЛЬНЫХ ИДЕЙ','Пиздюлей тебе надо','Пиздюлями не кидайся'):
+            with self.subTest(original=original):
+                rendered=sample(original)
+                self.assertEqual([w['text'] for w in rendered['words'] if w['profane']],[original.split()[0]])
+
+    def test_cursive_latin_transcription_requires_mixed_script_agreement(self):
+        first=sample('Tusga',confidence=.94)
+        second=sample('Tu3ga',confidence=.68)
+        result=ocr._cursive_relabel(first,second)
+        self.assertEqual(result['text'],'Пизда')
+        self.assertTrue(result['words'][0]['profane'])
+        self.assertEqual([x['box'] for x in result['chars']],[x['box'] for x in first['chars']])
+        self.assertEqual(ocr._cursive_relabel(first,sample('Tusga'))['text'],'Tusga')
+        self.assertEqual(ocr._cursive_relabel(first,sample('Tu3ga',confidence=.35))['text'],'Tusga')
+        self.assertEqual(ocr._cursive_relabel(sample('Tosga'),second)['text'],'Tosga')
+
+    def test_negated_imperative_and_neutral_particle_boundaries(self):
+        result=sample('Нееби мне мозги',units('Нееби мне мозги'))
+        self.assertEqual([w['text'] for w in result['words']],['Не','еби','мне','мозги'])
+        self.assertEqual([w['text'] for w in result['words'] if w['profane']],['еби'])
+        line=sample('какой жеты еблан',units('какой же ты еблан'))
+        self.assertEqual([w['text'] for w in line['words']],['какой','же','ты','еблан'])
+        self.assertFalse(any(w['profane'] for w in sample('Неединый')['words']))
+
     def test_exact_word_offsets_and_character_boxes(self):
         line = sample('В РОТ ЕГО ЕБАТЬ!')
         self.assertEqual(line['text'], 'В РОТ ЕГО ЕБАТЬ!')

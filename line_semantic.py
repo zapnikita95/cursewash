@@ -23,6 +23,7 @@ _EXCLAMATIONS = (
     (re.compile(r'\s*в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]бать\s*[!?….,]*\s*', re.I),
      'Да что ж такое'),
     (re.compile(r'\s*[её]бать\s+копать\s*[!?….,]*\s*', re.I), 'Вот это да'),
+    (re.compile(r'\s*[её]бать\s*ту\s*люсю\s*[!?….,]*\s*', re.I), 'Вот это да'),
     (re.compile(r'\s*[её]бан(?:ый|ный)\s+рот\s*[!?….,]*\s*', re.I), 'Ё-моё'),
     (re.compile(r'\s*[её]бан(?:ый|ный)\s+стыд\s*[!?….,]*\s*', re.I), 'Какой стыд'),
     (re.compile(r'\s*завали\s+[её]бал(?:о|ьник)\s*[!?….,]*\s*', re.I), 'Закрой рот'),
@@ -32,6 +33,19 @@ _EXCLAMATIONS = (
     (re.compile(r'\s*не\s+[её]би\s+мне\s+голову\s*[!?….,]*\s*', re.I), 'Не морочь мне голову'),
     (re.compile(r'\s*не\s+[её]би\s+нам\s+голову\s*[!?….,]*\s*', re.I), 'Не морочь нам голову'),
 )
+_MOUTH_PAST = re.compile(r'(?<!\w)(?:в\s+рот\s+(?:(?P<before>его|её|ее|их|тебя|меня|это|вс[её]|такое)\s+)?(?P<verb>[её]бал(?:а|о|и)?)(?:\s+(?P<after>его|её|ее|их|тебя|меня|это|вс[её]|такое))?)(?!\w)',re.I)
+_NEGATIVE_CACHE_LIMIT = 128
+_NEGATIVE_RETRY_LIMIT = 2
+
+
+def _cache_miss(proposal_cache,key):
+    if not isinstance(proposal_cache,dict):
+        return
+    previous=proposal_cache.get(key,{})
+    if key in proposal_cache or len(proposal_cache)<_NEGATIVE_CACHE_LIMIT:
+        proposal_cache[key]={'valid_model_misses':previous.get('valid_model_misses',0)+1}
+
+
 _EMBEDDED_IDIOMS=(
     (re.compile(r'(?<!\w)в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]б(?:ать|ись)(?!\w)',re.I),'ё-моё'),
     (re.compile(r'(?<!\w)[её]бать\s+копать(?!\w)',re.I),'вот это да'),
@@ -47,32 +61,44 @@ def _canonical_text(line):
     previous = 0
     length = 0
     for word in sorted(line.get('words', []), key=lambda item: item['start']):
-        if not word.get('profane'):
-            continue
         start, end = int(word['start']), int(word['end'])
         if not previous <= start < end <= len(text):
             continue
         prefix = text[previous:start]
+        # The OCR tokenizer holds separately aligned lexical spans, even
+        # where CTC omitted a space. The semantic transcript restores those
+        # boundaries without shifting source-coordinate edit intervals.
+        if previous == start and start > 0 and text[start-1].isalnum() and text[start].isalnum():
+            prefix = ' '
         original = text[start:end]
-        canonical = str(word.get('normalized') or original)
-        # Detection normalisation deliberately collapses lookalikes. The
-        # language editor needs authentic Cyrillic morphology, including й.
-        if re.fullmatch(r'[А-Яа-яЁё]+',original) and profanity_spans(original):
-            canonical=original
-        if not profanity_spans(canonical):
-            canonical = original
-        canonical = _case_like(canonical, original)
-        parts.extend((prefix, canonical))
-        offset = length + len(prefix)
-        targets.append({'word': word, 'start': start, 'end': end,
-                        'canonical': canonical, 'canonical_start': offset})
-        length = offset + len(canonical)
-        previous = end
+        canonical = original
+        if not word.get('profane') and word.get('contextual_correction')=='pronoun_particle':
+            canonical=_case_like(str(word['normalized']),original)
+        if word.get('profane'):
+            canonical = str(word.get('normalized') or original)
+            if re.fullmatch(r'[А-Яа-яЁё]+',original) and profanity_spans(original):
+                canonical=original
+            if not profanity_spans(canonical):
+                canonical=original
+            canonical = _case_like(canonical,original)
+        parts.extend((prefix,canonical))
+        offset=length+len(prefix)
+        if word.get('profane'):
+            targets.append({'word':word,'start':start,'end':end,
+                            'canonical':canonical,'canonical_start':offset})
+        length=offset+len(canonical)
+        previous=end
     parts.append(text[previous:])
     return ''.join(parts), targets
 
 
 def _whole_exclamation(canonical, original):
+    past = _MOUTH_PAST.search(canonical)
+    if past and re.fullmatch(r'\s*(?:(?:я|ты|он|она|оно|мы|вы|они)\s+)?',canonical[:past.start()],re.I) and re.fullmatch(r'[!?….,\s]*',canonical[past.end():]):
+        subject = (past.group('before') or past.group('after') or 'его').casefold()
+        suffix = re.search(r'[!?….,]+\s*$',original)
+        phrase = 'Да ну ' + subject
+        return _case_like(phrase,original.rstrip('!?…., ')) + (suffix.group().strip() if suffix else '')
     for pattern, replacement in _EXCLAMATIONS:
         if pattern.fullmatch(canonical):
             suffix = re.search(r'[!?….,]+\s*$', original)
@@ -94,6 +120,8 @@ def _known_contextual(local, full, target, local_start, full_start):
         approved = trusted_replacement(context, target)
         if approved and _clean_choice(target, approved['replacement']):
             return approved
+    if re.fullmatch(r'\s*блядь[!?….,]*\s*',local,re.I):
+        return {'replacement':_case_like('блин',target),'basis':'interjection'}
     if re.fullmatch(r'\s*пизда[!?….,]*\s*',local,re.I):
         return {'replacement':_case_like('блин',target),'basis':'contextual_fallback'}
     morph = _morph()
@@ -135,7 +163,9 @@ def _decode_batch(text, allowed):
     result={}
     for key,value in answers.items():
         if key not in allowed:continue
-        options=[value] if isinstance(value,str) else value if isinstance(value,list) else []
+        if not isinstance(value,(str,list)) or isinstance(value,list) and not all(isinstance(item,str) for item in value):
+            continue
+        options=[value] if isinstance(value,str) else value
         result[key]=[option.strip() for option in options[:3]
                      if isinstance(option,str) and option.strip()]
     return result
@@ -166,11 +196,13 @@ def apply_line_edits(line, edits):
             continue
         if any(edit['start'] < boundary < edit['end'] for edit in edits):
             continue
-        if any(edit['start'] == boundary or edit['end'] == boundary for edit in edits):
+        if edits:
             insertions.append({'start': boundary, 'end': boundary, 'replacement': ' '})
     # For equal start positions replace the source word before inserting a
     # separator at its start, so offsets always refer to the unchanged OCR.
-    for edit in sorted([*edits, *insertions], key=lambda item: (item['start'], item['end']), reverse=True):
+    corrections=[{'start':w['start'],'end':w['end'],'replacement':_case_like(w['normalized'],w['text'])} for w in words
+                 if edits and w.get('contextual_correction')=='pronoun_particle' and not any(e['start']<w['end'] and e['end']>w['start'] for e in edits)]
+    for edit in sorted([*edits, *insertions,*corrections], key=lambda item: (item['start'], item['end']), reverse=True):
         text = text[:edit['start']] + edit['replacement'] + text[edit['end']:]
     return text
 
@@ -238,6 +270,20 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
             continue
         covered=set()
         original=lines[i]['text']
+        # A greeting and an addressed noun form a vocative utterance, not
+        # adjective agreement. Restore the conventional comma before a
+        # grammatical noun alternative.
+        if len(targets)==1:
+            target=targets[0];offset=target['canonical_start'];before=canonical[:offset]
+            if re.fullmatch(r'\s*(?:здаро(?:ва|во)|дарова|здоров(?:а|о)|привет|приветствую|здравствуйте|салют|добрый день|доброе утро)\s*[,!]?',before.strip(),re.I):
+                noun=_noun_intent(target['canonical'],'',canonical[offset+len(target['canonical']):],_morph())
+                if noun and noun[0]=='insult':
+                    greeting=before.rstrip(' ,!')+', '
+                    replacement=_noun_inflected(noun,greeting,canonical[offset+len(target['canonical']):],_morph())
+                    if replacement and _clean_choice(target['canonical'],replacement):
+                        phrase=greeting+_case_like(replacement,target['canonical'])+canonical[offset+len(target['canonical']):]
+                        output[i]['edits'].append({'start':0,'end':len(original),'replacement':_case_like(phrase,original),'basis':'contextual_vocative','targets':[target['word']]})
+                        continue
         for pattern,replacement in _EMBEDDED_IDIOMS:
             for match in pattern.finditer(original):
                 matched=[target for target in targets if match.start()<=target['start'] and target['end']<=match.end()]
@@ -246,6 +292,16 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                     'replacement':_case_like(replacement,match.group()),'basis':'contextual_idiom',
                     'targets':[target['word'] for target in matched]})
                 covered.update(target['start'] for target in matched)
+        for match in _MOUTH_PAST.finditer(original):
+            matched=[target for target in targets if match.start()<=target['start'] and target['end']<=match.end()]
+            if not matched or any(target['start'] in covered for target in matched):
+                continue
+            subject=(match.group('before') or match.group('after') or 'это').casefold()
+            replacement='забил'+match.group('verb').casefold()[4:]+' на '+subject
+            output[i]['edits'].append({'start':match.start(),'end':match.end(),
+                'replacement':_case_like(replacement,match.group()),'basis':'contextual_idiom',
+                'targets':[target['word'] for target in matched]})
+            covered.update(target['start'] for target in matched)
         for target in targets:
             if target['start'] in covered:continue
             prefix=canonical[:target['canonical_start']]
@@ -262,7 +318,13 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
             offset = offsets.get(i, 0) + target['canonical_start']
             token = target['canonical']
             key = (context, token, offset)
-            choice = proposal_cache.get(key) if isinstance(proposal_cache, dict) else None
+            cached = proposal_cache.get(key) if isinstance(proposal_cache,dict) else None
+            choice = cached if cached and 'replacement' in cached else None
+            if cached and cached.get('valid_model_misses',0)>=_NEGATIVE_RETRY_LIMIT:
+                output[i]['unresolved'].append(target['word'])
+                if diagnostic:
+                    diagnostic({'stage':'semantic_batch','outcome':'cached_hold','reason':'valid_candidate_limit'})
+                continue
             if not choice:
                 choice = _known_contextual(canonical, context, token, target['canonical_start'], offset)
             if choice:
@@ -296,12 +358,28 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                     proposal_cache[task['key']] = choice
             else:
                 output[i]['unresolved'].append(task['word'])
+                # Explicit valid model responses (including an empty array)
+                # can be remembered in this job. Transport errors and invalid
+                # JSON cannot suppress a later successful attempt.
+                if task['id'] in answers:
+                    _cache_miss(proposal_cache,task['key'])
 
     for i,result in enumerate(output):
         if (result['unresolved'] and allow_model and not lines[i].get('uncertain',False)
                 and len(canonical_lines[i])<180 and len(prepared[i][1])>=2):
+            key=('whole_line',canonical_lines[i],full[:500])
+            cached=proposal_cache.get(key) if isinstance(proposal_cache,dict) else None
             try:
-                whole=propose_rewrite(canonical_lines[i],scene=full[:500],runner=runner,timeout=45)
+                if cached and cached.get('valid_model_misses',0)>=_NEGATIVE_RETRY_LIMIT:
+                    whole={}
+                elif cached and 'whole_text' in cached:
+                    whole={'status':'candidate','text':cached['whole_text']}
+                else:
+                    whole=propose_rewrite(canonical_lines[i],scene=full[:500],runner=runner,timeout=45)
+                    if isinstance(proposal_cache,dict) and whole.get('status')=='candidate':
+                        proposal_cache[key]={'whole_text':whole['text']}
+                    elif whole.get('status')=='hold' and whole.get('text'):
+                        _cache_miss(proposal_cache,key)
                 if whole.get('status')=='candidate':
                     replacement=whole['text']
                     result['edits']=[{'start':0,'end':len(lines[i]['text']),

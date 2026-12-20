@@ -961,8 +961,12 @@ def _letter_band(core):
     return cleaned
 
 
-def infer_style(plane, preferred=None):
+def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
     catalog=fonts()
+    if reuse is not None:
+        name=reuse.get('font')
+        if name not in catalog:return None
+        catalog={name:catalog[name]}
     if not catalog:
         return None
     choices=[]
@@ -970,8 +974,28 @@ def infer_style(plane, preferred=None):
     input_pixels=plane.original.copy()
     input_pixels[~plane.valid,3]=0
     candidates=_ink_candidates(input_pixels)
-    topology=_ink_topology(candidates,input_pixels)
+    # Local morphological contrast recovers thin text on changing photographic
+    # backgrounds, including a clipped caption at the image boundary.
+    # Only a strong shape match can outrank ordinary palette candidates.
+    if np.mean(input_pixels[:,:,3]>100)>.65:
+        grey=cv2.cvtColor(input_pixels[:,:,:3],cv2.COLOR_RGB2GRAY)
+        diameter=max(7,min(41,round(plane.height*.27)|1))
+        kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(diameter,diameter))
+        for name,operation,polarity in (('dark_local',cv2.MORPH_BLACKHAT,grey<100),
+                                        ('light_local',cv2.MORPH_TOPHAT,grey>185)):
+            contrast=cv2.morphologyEx(grey,operation,kernel)
+            candidate=(contrast>35)&polarity&(input_pixels[:,:,3]>100)
+            _,labels,stats,_=cv2.connectedComponentsWithStats(candidate.astype(np.uint8),8)
+            for index,(x,y,w,h,area) in enumerate(stats[1:],1):
+                density=area/max(1,w*h)
+                if area>candidate.size*.10 or (area>candidate.size*.035 and density>.67 and h>plane.height*.78):
+                    candidate[labels==index]=False
+            amount=float(np.mean(candidate))
+            if .018<=amount<=.38:
+                candidates.append((name,candidate.astype(np.uint8)*255))
+    topology=_ink_topology([(name,mask) for name,mask in candidates if not name.endswith('_local')],input_pixels)
     for name, mask in candidates:
+        if name.endswith('_local') and choices and max(c[0] for c in choices)>=.90:continue
         data=tight(mask)
         if data is None or data[0].shape[0]<5:
             continue
@@ -994,11 +1018,19 @@ def infer_style(plane, preferred=None):
         contrast_bonus=.30*min(1.,contrast/150.)+topology.get(name,0.)
         cached[name]=(observations,crop,contrast_bonus-penalty)
         coarse=[]
-        for font in catalog:
+        local_catalog=catalog
+        if name.endswith('_local') and choices:
+            initial=max(choices,key=lambda item:item[0])
+            initial_fill=np.median(plane.original[:,:,:3][initial[-1]>0],axis=0)
+            # Luminance-based segmentation is meant to recover black/white
+            # ink over photos. With colored lettering it can mix the border
+            # into the fill; keep the independently ranked original family.
+            if np.ptp(initial_fill)>55:local_catalog={initial[1]:catalog[initial[1]]}
+        for font in local_catalog:
             score,stretch=_rank(plane,mask,observations,font,crop,include_words=False)
             coarse.append((score,font,stretch))
         shortlist=sorted(coarse,reverse=True)[:12]
-        if preferred and preferred in catalog and all(f!=preferred for _,f,_ in shortlist):
+        if preferred and preferred in local_catalog and all(f!=preferred for _,f,_ in shortlist):
             shortlist.append(next(row for row in coarse if row[1]==preferred))
         for _,font,_ in shortlist:
             score,stretch=_rank(plane,mask,observations,font,crop)
@@ -1007,6 +1039,18 @@ def infer_style(plane, preferred=None):
         return None
     choices.sort(key=lambda c:c[0], reverse=True)
     score,font,_,stretch,mask=choices[0]
+    if reference_fill is not None:
+        # A nearby or visually comparable row supplies a second measurement
+        # of the ink. Prefer a supported same-color glyph mask if the weak
+        # isolated row chose a photographic background cluster.
+        compatible=[]
+        for choice in choices:
+            if choice[0]<score-.20:continue
+            candidate_fill=np.median(plane.original[:,:,:3][choice[-1]>0],axis=0)
+            if np.linalg.norm(candidate_fill-np.asarray(reference_fill))<55 and _glyph_coverage(plane,choice[-1])>=.75:
+                compatible.append(choice)
+        if compatible:
+            score,font,_,stretch,mask=compatible[0]
     if preferred:
         alternative=next((choice for choice in choices if choice[1]==preferred),None)
         reliable=sum(char['text'].isalpha() and char.get('confidence',0)>=.65
@@ -1024,7 +1068,24 @@ def infer_style(plane, preferred=None):
         return None
     def profile(choice):
         rank,typeface,_,deformation,ink_mask=choice
-        fill=tuple(map(int,np.median(plane.original[:,:,:3][ink_mask>0],axis=0)))
+        pixels=plane.original[:,:,:3]
+        fill=tuple(map(int,np.median(pixels[ink_mask>0],axis=0)))
+        # Small, antialiased letters on soft backgrounds contain mixed
+        # foreground/background pixels. Estimate the stable high-contrast
+        # core instead of dimming the entire replacement to the mixed median.
+        if rank<.92 and plane.original[:,:,3].min()>245 and np.mean(ink_mask>0)<.16:
+            gray=cv2.cvtColor(pixels,cv2.COLOR_RGB2GRAY)
+            edges=cv2.Canny(gray,24,64)
+            support=cv2.dilate(ink_mask,np.ones((7,7),np.uint8))
+            ring=(cv2.dilate(support,np.ones((9,9),np.uint8))>0)&(support==0)
+            if ring.any() and np.mean(edges[ring]>0)<.13:
+                backdrop=cv2.inpaint(pixels.copy(),support,3,cv2.INPAINT_TELEA)
+                actual=pixels[ink_mask>0].astype(np.float32)
+                delta=np.linalg.norm(actual-backdrop[ink_mask>0],axis=1)
+                strong=actual[delta>=np.quantile(delta,.65)]
+                peak=np.median(strong,axis=0)
+                if 15<np.linalg.norm(peak-np.asarray(fill))<75:
+                    fill=tuple(map(int,peak))
         stroke,outline=_outline(plane,ink_mask,fill)
         observed_slant,uppercase=_glyph_traits(plane,ink_mask,typeface)
         weight_delta,weight_references=_calibrate_weight(plane,ink_mask,typeface)
@@ -1039,6 +1100,27 @@ def infer_style(plane, preferred=None):
                 'layout':_calibrate_layout(plane,ink_mask,typeface),
                 'ranking':list(unique.items())[:8]}
     selected=profile((score,font,'',stretch,mask))
+    if reuse is None and not selected['stroke'] and score<.90:
+        # A highly antialiased colored outline may be visible on a local
+        # contrast mask even when the direct palette core missed it. Retain
+        # the selected face and its geometry; corroborate only the outline.
+        for choice in choices:
+            if choice[1]!=font or not choice[2].endswith('_local') or choice[0]<score-.12:continue
+            extra=profile(choice)
+            if (extra['stroke'] and extra['outline'] is not None
+                    and np.linalg.norm(np.asarray(extra['fill'])-np.asarray(selected['fill']))<55
+                    and np.linalg.norm(np.asarray(extra['outline'])-np.asarray(selected['fill']))>90):
+                selected['stroke'],selected['outline']=extra['stroke'],extra['outline']
+                break
+    if reuse is not None:
+        # The previous accepted face is only a shortlist. Re-estimate its
+        # fill, contour, weight, baseline and glyph support from this frame.
+        if (selected['score']<reuse['score']-.14 or _glyph_coverage(plane,mask)<.85
+                or np.linalg.norm(np.asarray(selected['fill'])-np.asarray(reuse['fill']))>40
+                or abs(selected['stroke']-reuse['stroke'])>max(2,reuse['stroke']*.5)):
+            return None
+        selected['_alternatives']=[]
+        return selected
     alternatives=[]
     used={font}
     for choice in choices:
@@ -1049,6 +1131,19 @@ def infer_style(plane, preferred=None):
         used.add(choice[1])
         if len(alternatives)>=3:break
     selected['_alternatives']=alternatives
+    # Decorative capitals can be legible to people and still confusable
+    # (for example Г and Т). Keep a wider but color-consistent shortlist
+    # for retry only when a short complete caption fails independent OCR.
+    if len(''.join(c for c in plane.line['text'] if c.isalnum()))<=5:
+        verification=[]
+        for choice in choices:
+            if choice[1] in used or choice[0]<score-.25:continue
+            extra=profile(choice)
+            if np.linalg.norm(np.asarray(extra['fill'])-np.asarray(selected['fill']))>45:continue
+            verification.append(extra)
+            used.add(choice[1])
+            if len(verification)>=3:break
+        selected['_verification_alternatives']=verification
     return selected
 
 
@@ -1295,6 +1390,41 @@ def render_span(plane, current, style, start, end, replacement):
     # constrained to the complete lexical span, with no rectangular fill.
     radius=max(2,style['stroke']+2,min(6,round(old_h*.095)))
     removal=cv2.dilate(core,np.ones((2*radius+1,2*radius+1),np.uint8))
+    # A thin outlined caption over a smooth opaque background can lose one
+    # edge of a glyph in the selected color cluster. Follow connected edge
+    # support inside the observed letter lane before background restoration.
+    # Photographic detail and artwork are protected by the narrow lane and
+    # the smooth-background / weak-style conditions.
+    if whole_row and reliable_text and style['score']<.92 and source[:,:,3].min()>245:
+        grey=cv2.cvtColor(source[:,:,:3],cv2.COLOR_RGB2GRAY)
+        edges=cv2.Canny(grey,24,64)
+        lane=np.zeros_like(removal)
+        for a,u,c,v in target_boxes:
+            lane[max(0,ly-radius):min(core.shape[0],by+radius),max(0,a-2):min(core.shape[1],c+2)]=255
+        lane[~plane.valid[t:b,l:r]]=0
+        around=(cv2.dilate(removal,np.ones((9,9),np.uint8))>0)&(removal==0)
+        if around.any() and float(np.mean(edges[around]>0))<.20:
+            edge_support=cv2.bitwise_and(cv2.dilate(edges,np.ones((3,3),np.uint8)),lane)
+            count,labels,stats,_=cv2.connectedComponentsWithStats(edge_support,8)
+            for index,(cx,cy,cw,ch,area) in enumerate(stats[1:],1):
+                component=labels==index
+                if (area<=core.size*.08 and ch<=old_h+2*radius and cw<=max(old_h*2.5,12)
+                        and np.count_nonzero(component&(removal>0))>=max(2,area*.15)):
+                    removal[component]=255
+            # Where one glyph has substantially less visible ink than its
+            # neighbours, a detached terminal stroke can be outside the
+            # connected mask. On this smooth backdrop fill only that cell's
+            # actual text band, never the surrounding caption rectangle.
+            coverage=[np.count_nonzero(core[u:v,a:c])/max(1,(v-u)*(c-a))
+                      for a,u,c,v in alphabet_boxes]
+            if len(coverage)>=4:
+                typical=float(np.median(coverage))
+                for (a,u,c,v),amount in zip(alphabet_boxes,coverage):
+                    if amount>=typical*.70:continue
+                    y1,y2=max(u,ly-radius),min(v,by+radius)
+                    if y2<=y1:continue
+                    removal[y1:y2,max(0,a-radius):min(core.shape[1],c+radius)]=255
+            removal=cv2.dilate(removal,np.ones((3,3),np.uint8))
     isolated=np.zeros_like(removal)
     retained_art=np.zeros_like(removal,dtype=bool)
     if float(np.mean(source[:,:,3]<24))>.14:
@@ -1378,7 +1508,12 @@ def render_span(plane, current, style, start, end, replacement):
         premultiplied=cv2.inpaint(premultiplied,removal,3,cv2.INPAINT_TELEA)
         alpha=cv2.inpaint(alpha,removal,3,cv2.INPAINT_TELEA)
         alpha[isolated>0]=0
-        alpha[retained_art]=patch[:,:,3][retained_art]
+        # Reconstruct opacity inside the glyph removal mask as well as color.
+        # A text stroke touching illustration ink can belong to a large
+        # alpha component; retaining that stroke's original opacity paints
+        # dark ghost letters over regions where the backdrop is transparent.
+        # Outside the declared edit mask, the source alpha is preserved.
+        alpha[retained_art & (removal==0)]=patch[:,:,3][retained_art & (removal==0)]
         rgb=np.round(np.clip(np.divide(premultiplied.astype(np.float32)*255,alpha[:,:,None],
             out=np.zeros_like(premultiplied,dtype=np.float32),where=alpha[:,:,None]>0),0,255)).astype(np.uint8)
     # Measure natural width from the original full words, not letter count.

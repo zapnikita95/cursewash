@@ -65,12 +65,14 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
     source_has_noise=any(not str(w['text']).isalpha() for w in plane.line['words']
                          if not any(w['start']<edit['end'] and w['end']>edit['start'] for edit in plan['edits']))
     reads=[]
-    def accepted(text,confidence):
+    clean_ocr_corrected=any(key not in expected for key in preserved)
+    preserved=[key for key in preserved if key in expected]
+    def accepted(text,confidence,engine):
         read=_key(text)
         bad=_contains_profanity(text)
         ratio=SequenceMatcher(None,expected,read).ratio()
-        reads.append({'text':text,'confidence':confidence,'similarity':round(ratio,3),'profane':bad})
-        close=(read==expected or (plane.line['uncertain'] and (preserved or source_has_noise) and ratio>=.92
+        reads.append({'text':text,'confidence':confidence,'similarity':round(ratio,3),'profane':bad,'engine':engine})
+        close=(read==expected or (plane.line['uncertain'] and not clean_ocr_corrected and (preserved or source_has_noise) and ratio>=.92
                and abs(len(read)-len(expected))<=max(1,len(expected)*.035)))
         return (not bad and all(key in read for key in replacement_keys+preserved)
                 and close and (confidence>=.65 or plane.line['uncertain']))
@@ -79,13 +81,13 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
             text,confidence=recognize_crop(crop,language=language)
         except LineOCRError:
             continue
-        if accepted(text,confidence):
+        if accepted(text,confidence,language):
             return True,reads
     try:
         words=tesseract_ocr(crop,psm='7',glyphs_if_profanity=True)
         text=' '.join(word['text'] for word in words)
         confidence=sum(word.get('confidence',0.) for word in words)/max(1,len(words))
-        if accepted(text,confidence):return True,reads
+        if accepted(text,confidence,'tesseract'):return True,reads
     except (RuntimeError,OSError,SubprocessError):
         pass
     # A full reconstructed caption can be tiny or heavily outlined. Read its
@@ -114,8 +116,21 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
                             text, confidence = recognize_crop(image, language=language)
                         except LineOCRError:
                             continue
-                        if accepted(text, confidence):
+                        if accepted(text, confidence,language):
                             return True, reads
+    # A full exact read at moderate confidence can be corroborated by a
+    # different recognizer that confuses one visually similar Cyrillic glyph.
+    # This never accepts merely approximate or replacement-only text.
+    if len(expected)>=8 and not any(r['profane'] and r['confidence']>=.65 for r in reads):
+        exact=[r for r in reads if _key(r['text'])==expected and r['confidence']>=.50]
+        for first in exact:
+            for second in reads:
+                other=_key(second['text'])
+                if (second['engine']==first['engine'] or second['profane'] or second['confidence']<.82
+                        or len(other)!=len(expected)):continue
+                different=[(a,b) for a,b in zip(expected,other) if a!=b]
+                if len(different)==1 and set(different[0])=={'и','й'}:
+                    return True,reads
     return False,reads
 
 
@@ -144,8 +159,11 @@ def _render_line(plane, current, style, plan, emit):
             return proposed,[(edit,evidence) for edit in edits],candidate,None
         return None
 
-    for fallback in (False,True):
-        for candidate in styles:
+    attempts_by_layout=[(False,styles),(True,styles)]
+    extra=style.get('_verification_alternatives',[])
+    if extra:attempts_by_layout.extend(((False,extra),(True,extra)))
+    for fallback, candidates in attempts_by_layout:
+        for candidate in candidates:
             edits=[dict(edit,replacement=edit['replacement'].upper())
                    if candidate.get('uppercase') is True else edit for edit in plan['edits']]
             expected=apply_line_edits(plane.line,edits)
@@ -232,11 +250,24 @@ def _related_style(line, style, references):
         if np.linalg.norm(np.asarray(prior['fill'])-np.asarray(style['fill'])) >= 42:
             continue
         compatible.append((separation/max(height,old_height), -prior['score'], prior))
-    return min(compatible,key=lambda item: item[:2])[2] if compatible else None
+    if compatible:
+        return min(compatible,key=lambda item:item[:2])[2]
+    # Widely separated captions can share the same typeface (classic meme
+    # top/bottom captions). Use a strong reference only for a weak row with
+    # compatible geometry. The style fitter must confirm its actual ink.
+    if style['score']<.80:
+        distant=[]
+        for other,prior in references:
+            a,u,c,v=other['box'];other_height=max(1,v-u)
+            overlap=max(0,min(r,c)-max(l,a))/max(1,min(r-l,c-a))
+            if .56<=height/other_height<=1.75 and overlap>=.35 and prior['score']>=.82:
+                distant.append((abs((t+b-u-v)/2)/max(height,other_height),-prior['score'],prior))
+        if distant:return min(distant,key=lambda item:item[:2])[2]
+    return None
 
 
 def process_line_image(source,destination,*,progress=None,proposal_cache=None,diagnostic=None,
-                       cloud_vision=False,cloud_allowed=None,replace_words=True):
+                       cloud_vision=False,cloud_allowed=None,replace_words=True,style_cache=None):
     """Return a normal image report, or None to request the existing fallback.
 
     All detected words on a line are committed as one unit. An incomplete
@@ -330,7 +361,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
     for line,plan in zip(lines,plans):
         if plan['edits'] or plan['unresolved'] or len(_key(line['text']))<3 or line['confidence']<.74:
             continue
-        if not any(.70<(line['box'][3]-line['box'][1])/max(1,target_line['box'][3]-target_line['box'][1])<1.45
+        if not any(.56<(line['box'][3]-line['box'][1])/max(1,target_line['box'][3]-target_line['box'][1])<1.75
                    for target_line,_ in targets):continue
         try:
             style=infer_style(LinePlane(original,line,lines))
@@ -345,20 +376,44 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
         try:
             if plan['edits'] and not plan['unresolved']:
                 plane=LinePlane(original,line,lines)
-                style=infer_style(plane)
+                # Per-animation reuse of a previously *verified* typeface.
+                # Full recognition and independent output OCR still run on
+                # each distinct frame; current color/contour/mask are inferred.
+                style_key=(line['text'],plane.width//8,plane.height//8)
+                cached=style_cache.get(style_key) if style_cache is not None else None
+                style=infer_style(plane,reuse=cached) if cached is not None else None
+                reused=style is not None
+                if reused:emit({'stage':'line_style','outcome':'reuse','font':style['font']})
+                else:style=infer_style(plane)
                 if style is not None:
                     related=_related_style(line,style,previous_styles)
-                    if related and related['font']!=style['font']:
-                        style=infer_style(plane,preferred=related['font']) or style
+                    if related:
+                        difference=np.linalg.norm(np.asarray(related['fill'])-np.asarray(style['fill']))
+                        if difference>=55 and style['score']<.80:
+                            guided=infer_style(plane,preferred=related['font'],reference_fill=related['fill'])
+                            if (guided is not None and np.linalg.norm(np.asarray(guided['fill'])-np.asarray(related['fill']))<55
+                                    and guided['score']>=style['score']-.20):
+                                style=guided
+                        elif related['font']!=style['font']:
+                            style=infer_style(plane,preferred=related['font']) or style
                 if style is None:
                     diagnostics['render_hold']+=len(line_targets)
                 else:
                     proposed,rendered,accepted_style,reason=_render_line(plane,current,style,plan,emit)
+                    if reason and reused:
+                        # Shortlist miss must not turn a previously solvable
+                        # frame into a blur. Retry the full font catalogue.
+                        full_style=infer_style(plane)
+                        if full_style is not None:
+                            proposed,rendered,accepted_style,reason=_render_line(plane,current,full_style,plan,emit)
                     if reason:
                         diagnostics[reason]+=len(line_targets)
                     else:
                         current=proposed
                         previous_styles.append((line,accepted_style))
+                        if style_cache is not None and accepted_style['score']>=.85:
+                            style_cache[style_key]={key:accepted_style[key] for key in ('font','score','fill','stroke')}
+                            if len(style_cache)>24:style_cache.pop(next(iter(style_cache)))
                         for edit,evidence in rendered:
                             for word in edit['targets']:
                                 record={'text':word['text'],'replacement':edit['replacement'],

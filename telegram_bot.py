@@ -1,24 +1,24 @@
-"""Self-hosted Telegram bot for Cursewash."""
+"""Private local Telegram bot for CurseBeep."""
 from pathlib import Path
 from types import SimpleNamespace
 from functools import wraps
+from concurrent.futures import ThreadPoolExecutor
 import hashlib, hmac, json, math, os, re, secrets, sys, tempfile, threading, time
 import telebot, win32crypt
 from telebot import types
 from image_censor import censor_image
-from audio_censor import censor_audio, MODEL
+from cursebeep import censor_audio, MODEL
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 26
+PACK_PROCESSING_VERSION = 27
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')
 BOT_SHORT_DESCRIPTION = 'Уберу мат из стикеров, картинок, видео и аудио ✨'
-lock = threading.Lock()
 model = None
 _rewrite_log_lock = threading.Lock()
 
@@ -42,9 +42,7 @@ def new_rewrite_trace(kind):
     trace({'stage':'job','outcome':'started'})
     return trace
 
-SUPPORT_URL = os.environ.get('CURSEWASH_SUPPORT_URL', '').strip()
-SUPPORT = ('Если не получится, напиши администратору: ' + SUPPORT_URL if SUPPORT_URL else
-           'Если не получится, свяжись с администратором бота.')
+SUPPORT = 'Если не получится, напиши создателю: https://t.me/zapnikita95'
 REWRITE_PARTIAL = 'Не все слова удалось заменить. Оставшиеся скрыты размытием.'
 PUBLIC_ERRORS = {
     'unknown': 'Не получилось обработать файл — попробуй ещё раз. ' + SUPPORT,
@@ -135,6 +133,39 @@ def save_state(data):
     tmp = STATE.with_suffix('.tmp')
     tmp.write_text(json.dumps(data), encoding='utf8')
     os.replace(tmp, STATE)
+
+_capture_lock = threading.Lock()
+
+def capture_owner_sample(source, user_id, media_format):
+    """Capture one explicitly requested owner sample locally for diagnosis."""
+    folder = ROOT / '.production-diagnostics'
+    request = folder / 'capture-next.json'
+    if not request.is_file():
+        return False
+    try:
+        with _capture_lock:
+            if not request.is_file() or user_id != load_state().get('owner'):
+                return False
+            data = json.loads(request.read_text(encoding='utf8'))
+            expires = data.get('expires_at')
+            if not isinstance(expires, (int, float)) or not time.time() < expires <= time.time()+900:
+                request.unlink(missing_ok=True)
+                return False
+            suffix = Path(source).suffix.lower()
+            if suffix not in ('.webp', '.webm', '.tgs', '.png') or media_format not in ('static', 'video', 'animated'):
+                return False
+            basename = 'sample-' + str(time.time_ns())
+            target = folder / (basename + suffix)
+            with target.open('xb') as f:
+                f.write(Path(source).read_bytes())
+            meta = {'file':target.name,'format':media_format,'captured_at':time.time()}
+            (folder / (basename + '.json')).write_text(json.dumps(meta),encoding='utf8')
+            request.unlink(missing_ok=True)
+            print('owner diagnostic sample saved:', media_format, flush=True)
+            return True
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        print('owner diagnostic sample failed:',type(exc).__name__,flush=True)
+        return False
 
 def init_claim():
     if STATE.exists(): raise RuntimeError('Bot state already exists')
@@ -275,16 +306,55 @@ def verify_pack_with_proof(bot, actual, entries, progress=None):
                       'remote_file_id':current.file_id,'local_sha256':entry[2]['sha256']}
                      for i,(current,entry) in enumerate(zip(actual,entries))]}
 
+class JobDispatcher:
+    """Independent bounded workers so long jobs cannot occupy short-job slots."""
+    DEFAULT_LANES = {'static': (2, 32), 'animation': (2, 8), 'audio': (1, 8), 'pack': (1, 8)}
+
+    def __init__(self, lanes=None):
+        self.lanes = dict(lanes or self.DEFAULT_LANES)
+        self._guard = threading.Lock()
+        self._pending = {lane: 0 for lane in self.lanes}
+        self._pools = {lane: ThreadPoolExecutor(max_workers=workers, thread_name_prefix='cursewash-'+lane)
+                       for lane,(workers,_) in self.lanes.items()}
+
+    def reserve(self, lane):
+        """Reserve capacity before charging quota; return queued position or None."""
+        with self._guard:
+            workers, capacity = self.lanes[lane]
+            current = self._pending[lane]
+            if current >= capacity:
+                return None
+            self._pending[lane] += 1
+            return max(0,current-workers+1)
+
+    def release(self,lane):
+        with self._guard:
+            self._pending[lane] -= 1
+
+    def submit(self,lane,fn):
+        def invoke():
+            try:
+                fn()
+            finally:
+                self.release(lane)
+        return self._pools[lane].submit(invoke)
+
+    def shutdown(self):
+        for pool in self._pools.values():
+            pool.shutdown(wait=True)
+
+
 class Progress:
     """One editable status message, updated only with observed stages/counts."""
-    def __init__(self, bot, message):
+    def __init__(self, bot, message, sent=None, initial_text='Готовлю обработку…'):
         self.bot, self.chat_id = bot, message.chat.id
-        if getattr(message, 'message_id', None) is None:
-            sent = bot.send_message(self.chat_id, 'Готовлю обработку…')
-        else:
-            sent = bot.reply_to(message, 'Готовлю обработку…')
+        if sent is None:
+            if getattr(message, 'message_id', None) is None:
+                sent = bot.send_message(self.chat_id, initial_text)
+            else:
+                sent = bot.reply_to(message, initial_text)
         self.message_id = sent.message_id
-        self.last_text = 'Готовлю обработку…'
+        self.last_text = initial_text
         self.last_at = 0.0
         self._edit_lock = threading.Lock()
         self._estimate = None
@@ -361,17 +431,12 @@ class Progress:
             print('progress error update failed:', type(exc).__name__, flush=True)
             self.bot.send_message(self.chat_id, text)
 
-def main(resume_pack=None):
+def main(resume_pack=None, *, dispatcher=None):
     global model
-    token = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
-    if not token and TOKEN.is_file():
-        token = win32crypt.CryptUnprotectData(TOKEN.read_bytes(), None, None, None, 0)[1].decode()
-    if not token:
-        raise SystemExit('Set TELEGRAM_BOT_TOKEN before starting the bot.')
-    if not STATE.is_file():
-        raise SystemExit('Run python telegram_bot.py --init-claim first.')
+    token = win32crypt.CryptUnprotectData(TOKEN.read_bytes(), None, None, None, 0)[1].decode()
     bot = telebot.TeleBot(token, threaded=True)
     state_lock = threading.Lock()
+    dispatcher = dispatcher if dispatcher is not None else JobDispatcher()
 
     def safe_message(fn):
         @wraps(fn)
@@ -551,6 +616,7 @@ def main(resume_pack=None):
         out = directory / ('result.webm' if animated or video else 'result.webp')
         download(sticker.file_id, getattr(sticker, 'file_size', None), source, progress)
         if not label:
+            capture_owner_sample(source, user_id, 'animated' if animated else 'video' if video else 'static')
         progress.update((label+' ' if label else '')+'Распознаю надписи…')
         if animated or video:
             from video_sticker import censor_video_sticker, censor_tgs_sticker, make_rewrite_frame_censor
@@ -584,22 +650,22 @@ def main(resume_pack=None):
         from rewrite_pipeline import unresolved_rewrite_count
         return out, fmt, count, animated, unresolved_rewrite_count(report) if mode=='rewrite' else 0
 
-    def image_job(chat, file_id, size, progress):
-        mode = censor_mode(chat)
+    def image_job(chat, file_id, size, progress, preferences):
+        mode = preferences.get('censor_mode','rewrite')
         with tempfile.TemporaryDirectory(prefix='bot-', dir=ROOT) as td:
             source, out = Path(td)/'source.png', Path(td)/'result.png'
             download(file_id, size, source, progress)
             progress.update('Распознаю надписи…')
-            report = censor_static(source, out, cloud_enabled(chat), chat, mode=mode, progress=progress)
+            report = censor_static(source, out, preferences.get('cloud_vision_enabled') is True, chat, mode=mode, progress=progress)
             from rewrite_pipeline import unresolved_rewrite_count
             caption = REWRITE_PARTIAL if mode=='rewrite' and unresolved_rewrite_count(report) else 'Проверьте результат: распознавание может пропустить слова.'
             progress.update('Отправляю результат…')
             with out.open('rb') as f: bot.send_document(chat, f, visible_file_name='censored.png', caption=caption)
 
-    def sticker_job(chat, sticker, progress):
-        mode = censor_mode(chat)
+    def sticker_job(chat, sticker, progress, preferences):
+        mode = preferences.get('censor_mode','rewrite')
         with tempfile.TemporaryDirectory(prefix='bot-', dir=ROOT) as td:
-            out, fmt, count, converted, missing = process_sticker(sticker, Path(td), progress, cloud_vision=cloud_enabled(chat), user_id=chat, mode=mode)
+            out, fmt, count, converted, missing = process_sticker(sticker, Path(td), progress, cloud_vision=preferences.get('cloud_vision_enabled') is True, user_id=chat, mode=mode)
             progress.update('Отправляю стикер…')
             with out.open('rb') as f: bot.send_sticker(chat, f)
             if missing:
@@ -607,7 +673,27 @@ def main(resume_pack=None):
             elif count == 0:
                 bot.send_message(chat, 'Надпись не найдена: проверьте, остались ли слова на стикере.')
 
-    def audio_job(chat, file_id, size, suffix, progress):
+    def animation_job(chat,file_id,size,suffix,progress,preferences):
+        from video_sticker import censor_animation,make_rewrite_frame_censor
+        with tempfile.TemporaryDirectory(prefix='bot-',dir=ROOT) as td:
+            source,out=Path(td)/('source'+suffix),Path(td)/('result'+suffix)
+            download(file_id,size,source,progress)
+            started=time.monotonic()
+            def on_frame(done,total):
+                progress.set_estimate(remaining_bounds(time.monotonic()-started,done,total))
+                progress.update('Кадры: '+progress_bar(done,total))
+            mode=preferences.get('censor_mode','rewrite')
+            trace=new_rewrite_trace('animation') if mode=='rewrite' else None
+            options={'frame_censor':make_rewrite_frame_censor(diagnostic=trace)} if trace else {}
+            report=censor_animation(source,out,progress=on_frame,**options)
+            progress.set_estimate(None)
+            progress.update('Отправляю анимацию…',force=True)
+            missing=report.get('rewrite_unresolved',0)
+            if trace:trace({'stage':'job','outcome':'partial' if missing else 'complete','frames':report['frames'],'rewrite_unresolved':missing})
+            with out.open('rb') as f:bot.send_animation(chat,f)
+            if missing:bot.send_message(chat,REWRITE_PARTIAL)
+
+    def audio_job(chat, file_id, size, suffix, progress, preferences):
         global model
         with tempfile.TemporaryDirectory(prefix='bot-', dir=ROOT) as td:
             source = Path(td)/('source'+suffix)
@@ -627,7 +713,7 @@ def main(resume_pack=None):
                     progress.update(label + ': ' + progress_bar(done, total))
                 else:
                     progress.update(label + '…')
-            with_text = suffix == '.mp4' and bool(settings(load_state(), chat).get('video_text_enabled'))
+            with_text = suffix == '.mp4' and bool(preferences.get('video_text_enabled'))
             if with_text:
                 from video_text import censor_video_text
                 frame_started = time.monotonic()
@@ -654,10 +740,10 @@ def main(resume_pack=None):
                     bot.send_video(chat, f, caption=caption)
                 else: bot.send_audio(chat, f, caption='Проверьте результат на пропущенные слова.')
 
-    def pack_job(msg, source_name, progress):
+    def pack_job(msg, source_name, progress, preferences):
         user_id = msg.from_user.id
-        use_cloud = cloud_enabled(user_id)
-        selected_mode = censor_mode(user_id)
+        use_cloud = preferences.get('cloud_vision_enabled') is True
+        selected_mode = preferences.get('censor_mode','rewrite')
         progress.update('Получаю состав стикерпака…')
         try:
             original = bot.get_sticker_set(source_name)
@@ -873,7 +959,7 @@ def main(resume_pack=None):
         except Exception as exc:
             raise PublicError('pack_ready', link=f'https://t.me/addstickers/{name}') from exc
 
-    def run_job(msg, fn, started=None, kind='media', size=None):
+    def run_job(msg, fn, started=None, kind='media', size=None, lane='static'):
         if not authorized(msg):
             if started is not None: started.set()
             return
@@ -891,61 +977,87 @@ def main(resume_pack=None):
             if started is not None: started.set()
             bot.reply_to(msg, PUBLIC_ERRORS['too_large'])
             return
-        if not lock.acquire(blocking=False):
+        queued=dispatcher.reserve(lane)
+        if queued is None:
             if started is not None: started.set()
-            bot.reply_to(msg, 'Сейчас обрабатываю другой файл. Попробуйте чуть позже.')
+            bot.reply_to(msg, 'Очередь заполнена, попробуй отправить файл чуть позже.')
             return
-        progress = None
-        reservation = None
+        reservation=None
+        submitted=False
         try:
             message_id=getattr(msg, 'message_id', None)
             if message_id is not None:
-                reservation=usage.reserve(user_id, username, f'{msg.chat.id}:{message_id}', kind)
+                reservation=usage.reserve(user_id,username,f'{msg.chat.id}:{message_id}',kind)
                 if reservation['duplicate']:
                     return
                 if not reservation['accepted']:
-                    bot.reply_to(msg, 'На сегодня все 10 обработок закончились. Новые появятся в полночь по Москве 🌙')
+                    bot.reply_to(msg,'На сегодня все 10 обработок закончились. Новые появятся в полночь по Москве 🌙')
                     return
                 if reservation['warning']:
-                    try: bot.send_message(msg.chat.id, 'Осталось 3 обработки на сегодня ✨')
-                    except Exception: print('quota warning delivery failed', flush=True)
-            if started is not None: started.set()
-            progress = Progress(bot, msg)
-            fn(progress)
-            progress.finish()
-            if reservation:
-                try: usage.finish(reservation['reservation_id'], 'succeeded')
-                except Exception: print('usage audit update failed', flush=True)
+                    try:bot.send_message(msg.chat.id,'Осталось 3 обработки на сегодня ✨')
+                    except Exception:print('quota warning delivery failed',flush=True)
+            preferences=settings(load_state(),user_id).copy()
+            initial='Файл в очереди — начну обработку, когда освобожусь.' if queued else 'Готовлю обработку…'
+            sent=bot.send_message(msg.chat.id,initial) if message_id is None else bot.reply_to(msg,initial)
+            def process():
+                progress=None
+                try:
+                    if started is not None:started.set()
+                    progress=Progress(bot,msg,sent=sent,initial_text=initial)
+                    if queued:progress.update('Готовлю обработку…',force=True)
+                    fn(progress,preferences)
+                    progress.finish()
+                    if reservation:
+                        try:usage.finish(reservation['reservation_id'],'succeeded')
+                        except Exception:print('usage audit update failed',flush=True)
+                except Exception as exc:
+                    if reservation:
+                        try:usage.finish(reservation['reservation_id'],'failed')
+                        except Exception:print('usage audit update failed',flush=True)
+                    if progress is not None:progress.fail(exc)
+                    else:bot.send_message(msg.chat.id,public_error_text(exc))
+                    log_problem('job',exc)
+            dispatcher.submit(lane,process)
+            submitted=True
         except Exception as exc:
             if reservation and reservation.get('accepted'):
-                try: usage.finish(reservation['reservation_id'], 'failed')
-                except Exception: print('usage audit update failed', flush=True)
-            note = public_error_text(exc)
-            if progress is not None: progress.fail(exc)
-            else: bot.send_message(msg.chat.id, note)
-            log_problem('job', exc)
+                try:usage.finish(reservation['reservation_id'],'failed')
+                except Exception:print('usage audit update failed',flush=True)
+            bot.reply_to(msg,public_error_text(exc))
+            log_problem('job admission',exc)
         finally:
-            if started is not None: started.set()
-            lock.release()
+            if not submitted:
+                dispatcher.release(lane)
+                if started is not None:started.set()
 
     @bot.message_handler(content_types=['photo'])
     @safe_message
     def photo(msg):
         p=msg.photo[-1]
-        run_job(msg, lambda progress: image_job(msg.chat.id, p.file_id, p.file_size, progress), kind='image', size=p.file_size)
+        run_job(msg, lambda progress,preferences: image_job(msg.chat.id, p.file_id, p.file_size, progress,preferences), kind='image', size=p.file_size)
 
     @bot.message_handler(content_types=['sticker'])
     @safe_message
     def sticker(msg):
         if not authorized(msg): return
-        run_job(msg, lambda progress: sticker_job(msg.chat.id, msg.sticker, progress), kind='sticker', size=getattr(msg.sticker, 'file_size', None))
+        run_job(msg, lambda progress,preferences: sticker_job(msg.chat.id, msg.sticker, progress,preferences), kind='sticker', size=getattr(msg.sticker, 'file_size', None),
+                lane='animation' if getattr(msg.sticker,'is_animated',False) or getattr(msg.sticker,'is_video',False) else 'static')
 
     @bot.message_handler(content_types=['video','audio','voice','video_note'])
     @safe_message
     def media(msg):
         item = getattr(msg, msg.content_type)
         suffix = '.mp4' if msg.content_type in ('video','video_note') else '.ogg' if msg.content_type == 'voice' else '.mp3'
-        run_job(msg, lambda progress: audio_job(msg.chat.id, item.file_id, item.file_size, suffix, progress), kind='video' if suffix == '.mp4' else 'audio', size=item.file_size)
+        run_job(msg, lambda progress,preferences: audio_job(msg.chat.id, item.file_id, item.file_size, suffix, progress,preferences), kind='video' if suffix == '.mp4' else 'audio', size=item.file_size, lane='audio')
+
+    @bot.message_handler(content_types=['animation'])
+    @safe_message
+    def animation(msg):
+        item=msg.animation
+        mime=getattr(item,'mime_type','')
+        suffix='.gif' if mime=='image/gif' else '.mp4'
+        size=getattr(item,'file_size',None)
+        run_job(msg,lambda progress,preferences:animation_job(msg.chat.id,item.file_id,size,suffix,progress,preferences),kind='animation',size=size,lane='animation')
 
     @bot.message_handler(content_types=['document'])
     @safe_message
@@ -953,10 +1065,12 @@ def main(resume_pack=None):
         d=msg.document
         ext=Path(d.file_name or '').suffix.lower()
         if ext in ('.png','.jpg','.jpeg','.webp'):
-            run_job(msg, lambda progress: image_job(msg.chat.id,d.file_id,d.file_size,progress), kind='image', size=d.file_size)
+            run_job(msg, lambda progress,preferences: image_job(msg.chat.id,d.file_id,d.file_size,progress,preferences), kind='image', size=d.file_size)
+        elif ext=='.gif':
+            run_job(msg,lambda progress,preferences:animation_job(msg.chat.id,d.file_id,d.file_size,ext,progress,preferences),kind='animation',size=d.file_size,lane='animation')
         elif ext in ('.mp4','.mp3','.m4a','.wav','.ogg'):
-            run_job(msg, lambda progress: audio_job(msg.chat.id,d.file_id,d.file_size,ext,progress), kind='video' if ext == '.mp4' else 'audio', size=d.file_size)
-        elif authorized(msg): bot.reply_to(msg,'Поддерживаются изображения PNG, JPG, WebP, видео MP4 и аудио MP3, M4A, WAV, OGG.')
+            run_job(msg, lambda progress,preferences: audio_job(msg.chat.id,d.file_id,d.file_size,ext,progress,preferences), kind='video' if ext == '.mp4' else 'audio', size=d.file_size, lane='audio')
+        elif authorized(msg): bot.reply_to(msg,'Поддерживаются изображения PNG, JPG, WebP, GIF, видео MP4 и аудио MP3, M4A, WAV, OGG.')
 
     @bot.message_handler(commands=['stats'])
     @safe_message
@@ -990,7 +1104,7 @@ def main(resume_pack=None):
         if not authorized(msg): return
         match=re.fullmatch(r'https?://t\.me/addstickers/([A-Za-z0-9_]+)/*', msg.text.strip(), re.I)
         if match:
-            run_job(msg,lambda progress: pack_job(msg,match.group(1),progress),kind='pack')
+            run_job(msg,lambda progress,preferences: pack_job(msg,match.group(1),progress,preferences),kind='pack',lane='pack')
         elif msg.text == 'Надписи на видео':
             with state_lock:
                 state=load_state()
@@ -1017,7 +1131,7 @@ def main(resume_pack=None):
         elif msg.text == 'Стикерпак':
             bot.reply_to(msg,'Пришли ссылку на стикерпак — я обработаю его и верну новую ссылку. Анимированные стикеры тоже можно!')
         elif msg.text == 'Картинка':
-            bot.reply_to(msg,'Пришлите изображение как фото или файл PNG, JPG, WebP.')
+            bot.reply_to(msg,'Пришли фото либо файл PNG, JPG, WebP или GIF.')
         elif msg.text == 'Видео и аудио':
             bot.reply_to(msg,'Пришли видео или аудио до 20 МБ — я обработаю звук и верну готовый файл. Для обработки используется онлайн-сервис.')
         elif msg.text == 'Стикер':
@@ -1026,21 +1140,19 @@ def main(resume_pack=None):
             bot.reply_to(msg,'Пришлите картинку, стикер, видео, аудио или ссылку на стикерпак. Размер файла — до 20 МБ.')
 
     bot.set_my_commands([types.BotCommand('start','Начать')])
-    worker = None
     if resume_pack:
         owner = load_state().get('owner')
         if not isinstance(owner, int): raise RuntimeError('Bot owner is not bound.')
         if not re.fullmatch(r'[A-Za-z0-9_]+', resume_pack): raise ValueError('Invalid sticker set name.')
         message = SimpleNamespace(chat=SimpleNamespace(id=owner,type='private'),from_user=SimpleNamespace(id=owner))
         started = threading.Event()
-        worker = threading.Thread(target=lambda: run_job(message,lambda progress: pack_job(message,resume_pack,progress),started=started), daemon=False)
-        worker.start()
-        if not started.wait(timeout=10): raise RuntimeError('Resume worker did not acquire the job lock.')
+        run_job(message,lambda progress,preferences: pack_job(message,resume_pack,progress,preferences),started=started,kind='pack',lane='pack')
+        if not started.wait(timeout=10): raise RuntimeError('Resume worker did not start.')
     print(f'Bot polling started (rewrite v{PACK_PROCESSING_VERSION})',flush=True)
     try:
         bot.infinity_polling(timeout=20, long_polling_timeout=20, skip_pending=False)
     finally:
-        if worker is not None: worker.join()
+        dispatcher.shutdown()
 
 if __name__ == '__main__':
     import msvcrt

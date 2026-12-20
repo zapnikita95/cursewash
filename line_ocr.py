@@ -62,7 +62,8 @@ _JOINED_FORMS = re.compile(
     r'ал(?:ся|ась|ось|ись|а|о|и)?|ан(?:ый|ая|ое|ые|ого|ому|ым|ых)|'
     r'анул(?:ся|ась|ись|а|и)?|аш(?:у|ишь|ит|ил|ить)|ош(?:у|ишь|ит|ил|ить)|'
     r'н(?:уть(?:ся)?|ул(?:ся|ась|ись)?|ешься|ется|ут|усь)|у|ешь|ет|ут)|'
-    r'долбоеб(?:а|у|ом|ами|ы|ов|ам|е)?|пизд(?:а|ец|ой|ы|е|у|ами|юк|атый|ить)|'
+    r'долб[оа]еб(?:а|у|ом|ами|ы|ов|ам|ах|е)?|пизд(?:а|ец|ой|ы|е|у|ами|юк|атый|ить)|'
+    r'п[ие]здюл(?:я|ей|и|ям|ями|ях)|[ао]хуительн(?:ый|ая|ое|ые|ого|ой|ому|ым|ыми|ых|ую|ом)|'
     r'бля(?:ть|дь|дина|динами|дей|дям|ди)|(?:на|по|ни|до|о)?ху(?:[йи]|я|е|ю|ев|[йи]ня|[йи]ни|[йи]не|евый|енно))'
 )
 _NO_JOIN = {'и', 'а', 'но', 'да', 'нет', 'ты', 'вы', 'мы', 'он', 'она', 'они',
@@ -92,6 +93,12 @@ _ADJECTIVE_PREDICATES = {'я','ты','он','она','оно','мы','вы','о�
 _OCR_VISUAL = str.maketrans({'a':'а','b':'в','c':'с','e':'е','h':'н','k':'к','m':'м',
                             'o':'о','p':'р','t':'т','x':'х','y':'у','0':'о','3':'з',
                             '6':'б','n':'п','u':'и','ү':'у'})
+# Russian cursive П, з and д resemble Latin T, s and g. A Latin reading
+# can only be relabelled with independent mixed-script OCR evidence.
+_CURSIVE_VISUAL = dict(_OCR_VISUAL)
+_CURSIVE_VISUAL.update(str.maketrans({'t':'п','s':'з','g':'д'}))
+_NEGATED_IMPERATIVE = re.compile(r'не(?:[её]би(?:те|сь|тесь)?|п[ие]зди(?:те)?|[её]башь(?:те)?)$', re.I)
+_NEUTRAL_PARTICLE_PRONOUN = re.compile(r'(же|ли|бы|ведь)(я|ты|он|она|оно|мы|вы|они)$', re.I)
 _MASKED_WORD = re.compile(r'(?<!\w)(?:бл[я*#@]+ть|еб[*#@]ть|х[*#@][йи]|п[*#@]зд\w*)(?!\w)', re.I)
 
 
@@ -418,6 +425,15 @@ def _gap_at(chars, offset):
     return (b[0]-a[2])/max(1., (a[2]-a[0]+b[2]-b[0])/2)
 
 
+def _adjective_noun_agreement(adjective,noun):
+    analyzer=_morphology()
+    if not analyzer or not _known_word(noun):return False
+    a=[p.tag for p in analyzer.parse(adjective) if p.tag.POS=='ADJF']
+    n=[p.tag for p in analyzer.parse(noun) if p.tag.POS=='NOUN' and p.is_known]
+    return any(all(not getattr(x,feature,None) or not getattr(y,feature,None) or getattr(x,feature)==getattr(y,feature)
+                   for feature in ('number','case','gender')) for x in a for y in n)
+
+
 def _split_fused(text, start, end, chars):
     """Recover lexical boundaries without cutting a genuine profane compound.
 
@@ -429,6 +445,16 @@ def _split_fused(text, start, end, chars):
     n = len(source)
     if n < 4 or n > 48 or _known_word(source):
         return None
+    # Preserve grammatical negation before a distinct imperative even if
+    # CTC omitted the space. Do not separate genuinely attached adjective
+    # prefixes (for example неебаный). Every original character is retained.
+    complete = sum(c['end']-c['start'] for c in chars if c['box'] and start <= c['start'] < end) == n
+    if complete and _NEGATED_IMPERATIVE.fullmatch(source):
+        return [(start,start+2),(start+2,end)]
+    neutral_pair = _NEUTRAL_PARTICLE_PRONOUN.fullmatch(source)
+    if complete and neutral_pair and _gap_at(chars,start+len(neutral_pair.group(1))) >= 0:
+        seam = start+len(neutral_pair.group(1))
+        return [(start,seam),(seam,end)]
     whole_profane=is_profanity(_canonical_word(source))
     if not whole_profane:
         # A standalone interjection may be recognized only as an exact word
@@ -445,7 +471,7 @@ def _split_fused(text, start, end, chars):
     if _JOINED_FORMS.fullmatch(source.casefold().replace('ё','е')):
         return None
     # All original glyphs must be available to place an edit safely.
-    if sum(c['end']-c['start'] for c in chars if c['box'] and start <= c['start'] < end) != n:
+    if not complete:
         return None
     prefixes = {i: p for i in range(n-2) if (p := _neutral_parts(source[:i])) is not None}
     suffixes = {j: p for j in range(3, n+1) if (p := _neutral_parts(source[j:])) is not None}
@@ -458,9 +484,9 @@ def _split_fused(text, start, end, chars):
         for j, suffix in suffixes.items():
             if j-i < 3 or (i == 0 and j == n):
                 continue
-            if suffix and (len(suffix[0]) < 4 or _gap_at(chars,start+j) < .22):
-                continue
             candidate = _canonical_word(source[i:j])
+            if suffix and (len(suffix[0]) < 4 or (_gap_at(chars,start+j) < .22 and not _adjective_noun_agreement(candidate,suffix[0]))):
+                continue
             if not is_profanity(candidate):
                 continue
             if not whole_profane and (not prefix or suffix or _function_form(prefix[-1]) not in _FUNCTION_WORDS
@@ -649,6 +675,29 @@ def _words(text, chars, line_box, alternate_text=None):
                 continue
         merged.append(first)
         i += 1
+    # Resolve a grammatical «что за + noun» boundary from a complete
+    # profanity noun and disallow attached verbal prefixes. This retains
+    # the exact source glyph intervals for downstream placement.
+    for i in range(len(merged)-1,0,-1):
+        previous,word=merged[i-1:i+1]
+        if previous['normalized']!='что' or not word['profane'] or not word['geometry_complete'] or not word['text'].casefold().startswith('за'):
+            continue
+        tail=word['text'][2:]
+        if not is_profanity(_canonical_word(tail)) or _JOINED_FORMS.fullmatch(word['text'].casefold().replace('ё','е')):
+            continue
+        from rewrite_policy import _noun_form
+        if _morphology() and _noun_form(_canonical_word(tail),_morphology()):
+            seam=word['start']+2
+            merged[i:i+1]=[_word(text,word['start'],seam,chars,line_box),_word(text,seam,word['end'],chars,line_box)]
+    for index in range(1,len(merged)-1):
+        prior,word,following=merged[index-1:index+2]
+        match=re.fullmatch(r'(ты|мы|вы|они)[ий]',word['text'],re.I)
+        if match and not word['profane'] and word['geometry_complete'] and prior['normalized'] in {'ну','да','ах','эх','вот'} and following['profane']:
+            from rewrite_policy import _noun_form
+            form=_noun_form(following['normalized'],_morphology()) if _morphology() else None
+            if form and form[0]=='insult':
+                word['normalized']=match.group(1).casefold()+' и'
+                word['contextual_correction']='pronoun_particle'
     for word,following in zip(merged,merged[1:]):
         if _geographic_title(word,following,text[word['end']:following['start']]):
             word['profane']=False
@@ -786,6 +835,37 @@ def _pick(primary, alternate):
     return alternate if quality(alternate) > quality(primary)+.045 else primary
 
 
+def _cursive_relabel(line, alternative):
+    """Correct a one-word cursive Latin lookalike using independent glyph evidence.
+
+    Require a complete, same-length mixed-script observation with a strong
+    Cyrillic/digit cue, a matching decoded obscene inflection and no known
+    lexical reading. Ordinary English and clean dictionary tokens stay intact.
+    """
+    source, other = line['text'], alternative['text']
+    if not re.fullmatch(r'[A-Za-z]{4,24}',source) or len(source)!=len(other):
+        return line
+    if not re.search(r'[А-Яа-яЁё3]',other) or alternative['confidence']<.60:
+        return line
+    canonical=source.casefold().translate(_CURSIVE_VISUAL)
+    observed=other.casefold().translate(_CURSIVE_VISUAL)
+    if canonical!=observed or not _JOINED_FORMS.fullmatch(canonical) or not is_profanity(canonical):
+        return line
+    if _known_word(source) or _known_word(other) or not line['geometry_complete']:
+        return line
+    # Source geometry and character offsets are unchanged. Use the recovered
+    # Cyrillic glyph identities for font matching, while retaining raw reads
+    # in the diagnostic alternatives.
+    corrected=''.join(c.upper() if s.isupper() else c for c,s in zip(canonical,source))
+    chars=[dict(c,text=corrected[c['start']:c['end']]) for c in line['chars']]
+    result=dict(line,text=corrected,chars=chars,words=_words(corrected,chars,line['box']))
+    result['alternatives']=[{'text':source,'confidence':line['confidence'],'engine':line['engine']},
+                            {'text':other,'confidence':alternative['confidence'],'engine':alternative['engine']}]
+    result['uncertain']=True
+    result['contextual_correction']='cursive_visual_consensus'
+    return result
+
+
 def _merge_recognizers(primary, alternate):
     merged = []
     used = set()
@@ -808,6 +888,7 @@ def _merge_recognizers(primary, alternate):
             selected['uncertain'] = (selected['confidence'] < .72 or not selected['geometry_complete']
                                      or (_key(selected['text']) != _key(rejected['text']) and
                                          selected['confidence'] < .88))
+            selected=_cursive_relabel(selected,rejected)
             merged.append(selected)
         else:
             merged.append(first)
@@ -816,6 +897,8 @@ def _merge_recognizers(primary, alternate):
 
 
 def _suspicious(line):
+    if re.search(r'(?i)\bв\s+рот\s+(?:(?:его|её|ее|их|тебя|меня|это|вс[её])\s+)?[её]дал(?:а|о|и)?\b',line['text']):
+        return True
     if line['confidence'] < .86 or not line['geometry_complete']:
         return True
     for word in line['words']:
@@ -846,6 +929,16 @@ def _enhanced_image(image, original):
         bg = 245 if image.getpixel((0,0))[0] < 120 else 15
         image = Image.alpha_composite(Image.new('RGBA',image.size,(bg,bg,bg,255)),transparent).convert('RGB')
     return ImageOps.autocontrast(image.convert('L'), cutoff=1).convert('RGB')
+
+
+def _needs_scale_retry(lines):
+    # Low-confidence, apparently clean text with unknown vocabulary may hide
+    # a real obscenity. Require another actual OCR read at higher resolution
+    # before trusting the first detector's transcription. Known words alone
+    # do not trigger this additional inference.
+    return any(re.search(r'(?i)\bв\s+рот\s+(?:(?:его|её|ее|их|тебя|меня|это|вс[её])\s+)?[её]дал(?:а|о|и)?\b',line['text']) or not any(w['profane'] for w in line['words']) and
+               any(len(w['text'])>=4 and not _known_word(w['text']) and
+                   w['confidence']<.90 for w in line['words']) for line in lines)
 
 
 def _needs_easy_retry(lines):
@@ -1025,6 +1118,16 @@ def recognize_lines(image) -> list[dict]:
                     enhanced = _run(_enhanced_image(source,image), 'cyrillic', width, height,
                                     scale=max(1.,min(1.5,1600/max(width,height))))
                     merged = _merge_recognizers(merged,enhanced)
+                except LineOCRUnavailable:
+                    pass
+            if _needs_scale_retry(merged) and max(width,height)<1280:
+                try:
+                    scaled = _run(source, 'cyrillic', width, height,
+                                  scale=min(2.,1600/max(width,height)))
+                    # No uncorroborated unrelated regions: the retry is for
+                    # words already observed by the first detector.
+                    scaled=[line for line in scaled if any(_overlap(line['box'],old['box'])>=.60 for old in merged)]
+                    merged = _merge_recognizers(merged,scaled)
                 except LineOCRUnavailable:
                     pass
             return _merge_easy(merged,source)

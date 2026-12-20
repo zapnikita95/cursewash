@@ -2,10 +2,7 @@
 from datetime import date, datetime, timedelta, timezone
 from contextlib import closing
 from pathlib import Path
-import os
 import sqlite3
-
-EXEMPT_USERNAME = os.environ.get('CURSEWASH_UNLIMITED_USERNAME', '').strip().lstrip('@').casefold()
 
 # Moscow has been UTC+03:00 since 2014. Avoid a tzdata dependency on Windows.
 MOSCOW = timezone(timedelta(hours=3), 'Europe/Moscow')
@@ -24,6 +21,19 @@ def _identity(user_id, username):
     if username is not None and not isinstance(username, str):
         raise ValueError('invalid Telegram username')
     return user_id, (username or '').strip().lstrip('@')[:64] or None
+
+
+def active_operations(path):
+    """Count queued/running admissions across all days without creating a DB.
+
+    An existing database that cannot be read raises an error, allowing a
+    controlled restart to keep the current process rather than guess idle.
+    """
+    path=Path(path)
+    if not path.exists():return 0
+    uri=path.resolve().as_uri()+'?mode=ro'
+    with closing(sqlite3.connect(uri,uri=True,timeout=5)) as db:
+        return int(db.execute("SELECT COUNT(*) FROM operations WHERE status='started'").fetchone()[0])
 
 
 class UsageStore:
@@ -66,13 +76,13 @@ class UsageStore:
         db.execute('''INSERT INTO users(user_id,username,first_seen,last_seen) VALUES(?,?,?,?)
                    ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,last_seen=excluded.last_seen''',
                    (user_id, username, stamp, stamp))
-        if EXEMPT_USERNAME and username and username.casefold() == EXEMPT_USERNAME and user_id != self.owner_id:
+        if username and username.casefold() == 'fleur_roar' and user_id != self.owner_id:
             # Bind once; a later account acquiring the same username does not
             # silently receive the original person's exemption.
             db.execute('INSERT OR IGNORE INTO exemptions(name,user_id,bound_at) VALUES(?,?,?)',
-                       (EXEMPT_USERNAME, user_id, stamp))
+                       ('fleur_roar', user_id, stamp))
         return user_id == self.owner_id or bool(db.execute(
-            'SELECT 1 FROM exemptions WHERE name=? AND user_id=?', (EXEMPT_USERNAME, user_id)).fetchone())
+            'SELECT 1 FROM exemptions WHERE name=? AND user_id=?', ('fleur_roar', user_id)).fetchone())
 
     def observe(self, user_id, username, now=None):
         user_id, username = _identity(user_id, username)
@@ -173,9 +183,9 @@ class UsageStore:
                        CASE WHEN u.user_id=? OR e.user_id IS NOT NULL THEN 1 ELSE 0 END AS unlimited
                 FROM users AS u
                 LEFT JOIN operations AS o ON o.user_id=u.user_id AND o.day=?
-                LEFT JOIN exemptions AS e ON e.name=? AND e.user_id=u.user_id
+                LEFT JOIN exemptions AS e ON e.name='fleur_roar' AND e.user_id=u.user_id
                 GROUP BY u.user_id,u.username,e.user_id
                 ORDER BY u.last_seen DESC,u.user_id ASC LIMIT ?
-            ''', (self.owner_id, day, EXEMPT_USERNAME, limit)).fetchall()
+            ''', (self.owner_id, day, limit)).fetchall()
         return [{'user_id':row['user_id'],'username':row['username'],
                  'operations':row['operations'],'unlimited':bool(row['unlimited'])} for row in rows]

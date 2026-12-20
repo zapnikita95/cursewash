@@ -4,13 +4,13 @@ A passing draft is not proof of semantic equivalence: callers must use a
 separate semantic/presentation gate or retain the existing blur.
 """
 from __future__ import annotations
-import json,os,re,shutil,subprocess,tempfile,time
+import json,os,re,subprocess,tempfile,time
 from pathlib import Path
 from russian_profanity import profanity_spans
 
 ROOT=Path(__file__).resolve().parent
-EXE=Path(os.environ.get('CURSEWASH_LLAMA_CLI') or shutil.which('llama-cli') or 'llama-cli.exe')
-MODEL=Path(os.environ.get('CURSEWASH_MODEL_PATH') or (ROOT/'models'/'model.gguf'))
+EXE=Path('C:/Users/1/AppData/Local/llama.cpp/llama-cli.exe')
+MODEL=Path('D:/OllamaData/blobs/sha256-1278394b693672ac2799eadc9a83fd98259a6a88a40acfb1dcaa6c6fc895a606')
 WORD=re.compile(r'[А-Яа-яЁё]+')
 
 def _has_bad(text):
@@ -163,6 +163,11 @@ def _agreement_mismatch(prefix, replacement):
  """Detect obvious adjective agreement conflicts; not a grammar proof."""
  m=re.search(r'([А-Яа-яЁё]+(?:[-‑–][А-Яа-яЁё]+)*)\s+$',prefix)
  if not m:return False
+ # Russian «это» can stand alone as a predicative demonstrative before
+ # a noun or adjective phrase (Это хороший план). Do not require neuter
+ # agreement in that syntactically ambiguous position. Other demonstrative
+ # forms (этот, эта, эти, этого) still constrain their following noun.
+ if m.group(1).casefold()=='это':return False
  morph=_morph();previous=morph.parse(re.sub(r'[‑–]','-',m.group(1)));parsed=morph.parse(replacement)
  adjectives=[p for p in previous if p.tag.POS=='ADJF']
  nouns=[p for p in parsed if p.tag.POS=='NOUN']

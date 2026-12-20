@@ -186,8 +186,8 @@ def censor_frame_baseline(source, destination, *, collect_rewrite=False):
 def make_rewrite_frame_censor(progress=None,diagnostic=None):
     """Reuse successful proposals and identical frames only within one job."""
     from collections import OrderedDict
-    import copy
-    proposal_cache = {}; frame_cache = OrderedDict(); frame_index = 0
+    import copy, hashlib
+    proposal_cache = {}; style_cache = {}; frame_cache = OrderedDict(); frame_index = 0
     def censor(source, destination):
         nonlocal frame_index
         frame_index += 1
@@ -197,22 +197,36 @@ def make_rewrite_frame_censor(progress=None,diagnostic=None):
         source,destination=Path(source),Path(destination)
         if source.resolve()==destination.resolve() or destination.exists():
             raise FileExistsError('Output already exists or is the source file.')
-        raw=source.read_bytes()
-        if raw in frame_cache:
-            data,report=frame_cache.pop(raw);frame_cache[raw]=(data,report)
-            trace({'stage':'frame','outcome':'cache_hit'})
-            destination.write_bytes(data);result=copy.deepcopy(report)
-            result['source']=str(source);result['output']=str(destination)
-            return result
+        # Equal decoded RGBA pixels are equal OCR input even if PNG metadata
+        # or compression differs. Hash both dimensions and bytes. Reuse the
+        # already verified output on disk; never reuse on a changed pixel.
+        with Image.open(source) as image:
+            rgba=image.convert('RGBA')
+            digest=hashlib.sha256(str(rgba.size).encode()+rgba.tobytes()).digest()
+        if digest in frame_cache:
+            cached,report=frame_cache.pop(digest)
+            if cached.is_file():
+                frame_cache[digest]=(cached,report)
+                trace({'stage':'frame','outcome':'cache_hit','identity':'decoded_rgba'})
+                shutil.copyfile(cached,destination)
+                result=copy.deepcopy(report)
+                result['source']=str(source);result['output']=str(destination)
+                return result
+
+        # During a graceful update the running bot may still hold the previous
+        # rewrite module. Pass the cache when supported by the loaded caller.
+        import inspect
+        parameters=inspect.signature(censor_and_rewrite).parameters
+        style_options={'style_cache':style_cache} if 'style_cache' in parameters or any(p.kind==inspect.Parameter.VAR_KEYWORD for p in parameters.values()) else {}
         result=censor_and_rewrite(source,destination,censor_fn=censor_frame_baseline,line_aware=True,
-                                  proposal_cache=proposal_cache,progress=progress,**({'diagnostic':trace} if diagnostic else {}))
+                                  proposal_cache=proposal_cache,progress=progress,**style_options,**({'diagnostic':trace} if diagnostic else {}))
         diagnostics=result.get('rewrite_diagnostics',{})
         from rewrite_pipeline import unresolved_rewrite_count
         trace({'stage':'frame','outcome':'partial' if unresolved_rewrite_count(result) else 'complete',**diagnostics})
         if (destination.is_file() and isinstance(diagnostics,dict) and
             not any(diagnostics.get(k,0) for k in ('unlocated','no_candidate','render_hold','verify_hold','exceptions'))):
-            frame_cache[raw]=(destination.read_bytes(),copy.deepcopy(result))
-            if len(frame_cache)>8:frame_cache.popitem(last=False)
+            frame_cache[digest]=(destination.resolve(),copy.deepcopy(result))
+            if len(frame_cache)>192:frame_cache.popitem(last=False)
         return result
     return censor
 
@@ -362,3 +376,75 @@ def censor_tgs_sticker(source, destination, *, frame_censor=censor_image, max_ou
     return {'output': str(destination), 'source_format': 'tgs', 'output_format': 'webm',
             'source_frames': frame_count, 'frames': outcount, 'source_fps': fps,
             'fps': float(outfps), 'duration': duration, 'censored': masked, 'rewrite_unresolved':rewrite_unresolved}
+
+
+def censor_animation(source,destination,*,frame_censor=censor_image,progress=None,max_output_bytes=20*1024*1024):
+    """Handle ordinary GIF files or silent Telegram MP4 animations frame by frame."""
+    source,destination=Path(source),Path(destination)
+    if not source.is_file():raise FileNotFoundError('Input animation not found.')
+    if destination.exists() or source.resolve()==destination.resolve():raise FileExistsError('Output already exists.')
+    ext=source.suffix.lower()
+    if ext not in ('.gif','.mp4') or destination.suffix.lower()!=ext:
+        raise ValueError('Animation format must be GIF or MP4.')
+    from rewrite_pipeline import unresolved_rewrite_count
+    with tempfile.TemporaryDirectory(prefix='animation-',dir=str(destination.parent)) as tmp:
+        tmp=Path(tmp); original=tmp/'source'; original.mkdir(); processed=tmp/'processed';processed.mkdir()
+        durations=[];loop=None;fps=None
+        if ext=='.gif':
+            with Image.open(source) as image:
+                count=getattr(image,'n_frames',1); loop=image.info.get('loop')
+                if count<1 or count>600 or max(image.size)>1280:raise ValueError('Animation dimensions or frame count are too large.')
+                for i in range(count):
+                    image.seek(i)
+                    durations.append(max(10,int(image.info.get('duration',100))))
+                    image.convert('RGBA').save(original/f'{i+1:04d}.png')
+                duration=sum(durations)/1000
+        else:
+            info=json.loads(_run(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=width,height,avg_frame_rate,r_frame_rate:format=duration','-of','json',str(source)]))
+            stream=info['streams'][0]; width,height=int(stream['width']),int(stream['height'])
+            avg=stream.get('avg_frame_rate','0/0')
+            fps=Fraction(avg if avg not in ('0/0','0','0/1') else stream['r_frame_rate'])
+            duration=float(info['format']['duration'])
+            if fps<=0 or fps>60 or not 0<duration<=30.1 or max(width,height)>1280 or min(width,height)<=0:
+                raise ValueError('Animation dimensions, duration or frame rate are invalid.')
+            times=json.loads(_run(['ffprobe','-v','error','-select_streams','v:0','-show_entries','frame=best_effort_timestamp_time','-of','json',str(source)]))
+            timestamps=[float(x['best_effort_timestamp_time']) for x in times['frames']]
+            count=len(timestamps)
+            if not 1<=count<=1800:raise ValueError('Animation frame count is too large.')
+            if any(abs((value-timestamps[0])-index*float(1/fps))>.01 for index,value in enumerate(timestamps)):
+                raise ValueError('Variable-rate MP4 animations are unsupported.')
+            _run(['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-y','-i',str(source),'-map','0:v:0','-fps_mode','passthrough',str(original/'%04d.png')])
+        if not 0<duration<=30.1:raise ValueError('Animation duration exceeds 30 seconds.')
+        frames=sorted(original.glob('*.png'))
+        if len(frames)!=count:raise RuntimeError('Not all animation frames were decoded.')
+        masked=0; unresolved=0
+        for index,frame in enumerate(frames,1):
+            out=processed/frame.name; result=_censor_frame(frame,out,frame_censor)
+            if not out.is_file():raise RuntimeError('A frame was not processed.')
+            number=result.get('censored',[]);masked+=len(number) if isinstance(number,list) else int(number)
+            unresolved+=unresolved_rewrite_count(result)
+            if progress:progress(index,count)
+        staged=tmp/('result'+ext)
+        if ext=='.gif':
+            # Pillow composites source frames above and may combine identical
+            # output frames with summed duration, preserving actual playback.
+            from contextlib import ExitStack
+            with ExitStack() as stack:
+                pictures=[stack.enter_context(Image.open(path)) for path in sorted(processed.glob('*.png'))]
+                options={'save_all':True,'append_images':pictures[1:],'duration':durations,'disposal':2,'optimize':False}
+                if loop is not None:options['loop']=loop
+                pictures[0].save(staged,**options)
+            with Image.open(staged) as check:
+                outduration=0
+                for i in range(check.n_frames):check.seek(i);outduration+=int(check.info.get('duration',100))
+            if abs(outduration/1000-duration)>.02:raise RuntimeError('Processed GIF duration changed.')
+        else:
+            for crf in (24,32,40):
+                _run(['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-y','-framerate',str(fps),'-i',str(processed/'%04d.png'),'-an','-vf','pad=ceil(iw/2)*2:ceil(ih/2)*2','-c:v','libx264','-pix_fmt','yuv420p','-crf',str(crf),'-movflags','+faststart',str(staged)])
+                if staged.stat().st_size<=max_output_bytes:break
+            verified=json.loads(_run(['ffprobe','-v','error','-select_streams','v:0','-count_frames','-show_entries','stream=nb_read_frames:format=duration','-of','json',str(staged)]))
+            if int(verified['streams'][0]['nb_read_frames'])!=count or abs(float(verified['format']['duration'])-duration)>2/float(fps)+.01:
+                raise RuntimeError('Processed MP4 duration or frame count changed.')
+        if staged.stat().st_size>max_output_bytes:raise ValueError('Processed animation exceeds the output size limit.')
+        with destination.open('xb') as dest,staged.open('rb') as src:shutil.copyfileobj(src,dest)
+    return {'output':str(destination),'frames':count,'duration':duration,'censored':masked,'rewrite_unresolved':unresolved}

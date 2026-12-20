@@ -3,6 +3,13 @@ from russian_profanity import find_profanity, is_profanity, profanity_spans
 
 
 class RussianProfanityTests(unittest.TestCase):
+    def test_new_verbal_and_vowel_variants(self):
+        for word in ('уебешь','уебете','хуею','охуеваю','долбаёбы','гавно','трахнуть','потрахнул'):
+            self.assertTrue(is_profanity(word),word)
+            self.assertTrue(profanity_spans(word),word)
+        for word in ('страхуешь','подстрахуешь','трахея','трахеит','трахаца','гребешь','гребете','говядина'):
+            self.assertFalse(is_profanity(word),word)
+
     def test_common_roots_and_inflections(self):
         words = ['хуй', 'хуёвый', 'нахуй', 'охуеть', 'хуя', 'пизда',
                  'пиздец', 'распиздяй', 'блядь', 'блять', 'бля',

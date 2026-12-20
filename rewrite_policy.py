@@ -62,11 +62,11 @@ def trusted_replacement(context:str,target:str,feedback_path:Path=FEEDBACK):
 
 # Semantic class for insults directed at people. The local model still chooses
 # the wording on the fly; the class rejects unrelated nouns and adjectives.
-_INSULT_STEMS=re.compile(r'(?:пид[оа]рас|пид[оа]р|су(?:к|ч)|муд(?:ак|ил)|долбо[её]б)',re.I)
+_INSULT_STEMS=re.compile(r'(?:пид[оа]рас|пид[оа]р|су(?:к|ч)|муд(?:ак|ил)|долб[оа][её]б)',re.I)
 _SURPRISE_STEM=re.compile(r'^(?:а|о)ху(?:ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|ева(?:ть|л[аио]?|ли|ю|ешь|ет|ем|ете|ют)|евш(?:ий|ая|ее|ие))$',re.I)
 _SURPRISE_LEMMAS={'обалдеть','удивиться','ошалеть','обомлеть','опешить','остолбенеть','обнаглеть','спятить','очуметь'}
 _INJURY_LEMMAS={'люли','люль','взбучка','трёпка','трепка','оплеуха','тумак','нагоняй','побои'}
-_INSULT_LEMMAS={'гад','гадина','подлец','подонок','мерзавец','мерзавка','негодяй','негодница','прохвост','урод','клоун','хам','злодей','грубиян','жулик','сволочь','балбес','болван','придурок'}
+_INSULT_LEMMAS={'дуралей','гад','гадина','подлец','подонок','мерзавец','мерзавка','негодяй','негодница','прохвост','урод','клоун','хам','злодей','грубиян','жулик','сволочь','балбес','болван','придурок'}
 
 
 # The coarse lexicon intentionally recognizes roots even when the ordinary
@@ -79,12 +79,13 @@ _NOUN_FAMILIES=(
  ('п[ие]зд[оа]болк','болтушка','болтушк',('болтушка','лгунья','врунья','обманщица'),'liar'),
  ('(?:херо|хрено)плет','поэт','поэт',('болтун','врун','лжец','лгун','брехун','пустослов'),'liar'),
  ('п[ие]здеж','нож','нож',('обман','вымысел','враньё','ложь'),'deception'),
- ('(?:долбо|мудо)еб','клоун','клоун',('болван','балбес','дурак','придурок'),'insult'),
+ ('долб[оа]еб','клоун','клоун',('болван','балбес','дурак','придурок','дуралей'),'insult'),
+ ('мудоеб','клоун','клоун',('болван','балбес','дурак','придурок'),'insult'),
  ('(?:долбо|мудо)ебк','болтушка','болтушк',('дурочка','глупышка','гадина'),'insult'),
  ('(?:пид[оа]рас|пид[оа]р|пидр|пид[еэ]раст)','клоун','клоун',('мерзавец','подлец','гад','негодяй'),'insult'),
  ('(?:мудак|говнюк|педик|п[ие]здюк)','дурак','дурак',('болван','дурак','гад','мерзавец'),'insult'),
  ('(?:мудозвон|еблан|г[ао]ндон|херо(?:грыз|сос)|хреногрыз)','клоун','клоун',('болван','мерзавец','гад','негодяй'),'insult'),
- ('уеб','обрубок','обруб',('мерзавец','негодяй','подонок','гад'),'insult'),
+ ('уеб','выродок','вырод',('придурок','мерзавец','негодяй','подонок','гад'),'insult'),
  ('мудил','задира','задир',('болван','дурак','гадина','тупица'),'insult'),
  ('(?:сук|сучк|сучар|шлюх)','собака','собак',('гадина','мерзавка','негодница','подлянка'),'insult'),
  ('бляд','медаль','медал',('гадина','мерзавка','негодница'),'insult'),
@@ -96,7 +97,7 @@ _NOUN_FAMILIES=(
  ('(?:дро)чегон','клоун','клоун',('бездельник','лодырь'),'insult'),
  ('(?:хуй|хер)н','земля','земл',('ерунда','чушь','фигня','дрянь'),'nonsense'),
  ('(?:херовин|залуп|манд)','малина','малин',('дрянь','ерунда','гадость'),'nonsense'),
- ('говн','барахло','барахл',('барахло','дерьмо','дрянь'),'nonsense'),
+ ('г[оа]вн','барахло','барахл',('барахло','дерьмо','дрянь'),'nonsense'),
  ('п[ие]здец','клоун','клоун',('кошмар','ужас','конец','крах'),'disaster'),
  ('похуизм','оптимизм','оптимизм',('равнодушие','безразличие'),'indifference'),
  ('похуист','оптимист','оптимист',('пофигист','равнодушный'),'indifference'),
@@ -405,6 +406,11 @@ def _attack_intent(source,token,start,morph):
  imminent=bool(set(w.casefold() for w in before[-3:])&{'ща','щас','сейчас','как','щаз'})
  if instrument:return ('instrument_hit',form)
  if human_target or imminent:return ('hit',form)
+ # A tangible, directly affected object also establishes a strike without
+ # an animate recipient; leave the ambiguous abstract uses for the model.
+ physical={'дверь','стена','окно','стекло','стол','пол','потолок','камень','шкаф','кресло','стул','машина','зеркало','доска','забор','ворота','коробка','кровать'}
+ if lower and any(p.tag.POS=='NOUN' and p.tag.case=='accs' and p.normal_form in physical for p in morph.parse(lower[0])):
+  return ('object_hit',form)
  # Non-reflexive future уебу/уебёт etc. normally denotes a strike when
  # no explicit destination occurs. This is safe even in short captions.
  if family=='direct' and 'futr' in features:return ('hit',form)
@@ -424,6 +430,7 @@ def _attack_fallback(intent,morph):
  choices={
   'instrument_hit':('огреть','ударить','стукнуть'),
   'hit':('врезать','ударить','стукнуть'),
+  'object_hit':('ударить','стукнуть'),
   'beating':('побить','избить','отлупить')
  }[kind]
  for lemma in choices:
@@ -472,6 +479,12 @@ def _ordinary_verb_fallback(token,morph):
  ):
   match=re.fullmatch(stem+r'(.*)',word)
   if match and match.group(1) in forms:return forms[match.group(1)]
+ habitual=re.fullmatch(r'наебыва(ть|ю|ешь|ет|ем|ете|ют|л|ла|ло|ли|й|йте)',word)
+ if habitual:return 'обманыва'+habitual.group(1)
+ exhausted=re.fullmatch(r'заеб(усь|ешься|ется|емся|етесь|утся|аться|ался|алась|алось|ались)',word)
+ if exhausted:
+  return {'усь':'устану','ешься':'устанешь','ется':'устанет','емся':'устанем','етесь':'устанете','утся':'устанут',
+          'аться':'устать','ался':'устал','алась':'устала','алось':'устало','ались':'устали'}[exhausted.group(1)]
  if word=='съебнется':return 'смоется'
  if word=='спизжу':return 'украду'
  if word=='ебошит':return 'работает'
@@ -668,6 +681,35 @@ def _contextual_fallback(source,token,start,morph):
  if word=='пиздить' and before in {'надо','хватит','прекрати','перестань'}:return 'врать'
  if word=='нахуя':return 'зачем'
  if word=='нехуй':return 'нечего'
+ if word in {'хуею','хуеем'} and before in {'я','мы'}:
+  return 'в шоке'
+ if word=='ебать' and after in {'как','сколько','что','какой','какая','какое','какие'}:
+  return 'ого'
+ if word in {'охуенно','ахуенно'}:
+  return 'круто'
+ if word in {'бля','блять','блядь'} and re.search(r'\bвот\s+это\s*$',prefix,re.I) and after:
+  return 'же'
+ # A coarse sexual-action verb has a transitive replacement so object case
+ # remains grammatical. Reflexive variants preserve their own verbal form.
+ sexual=re.fullmatch(r'(?:по|от|за|вы|пере)?трах(нуть|нул[аио]?|ну|нешь|нет|нем|нете|нут|ни|ните)',word)
+ if sexual:
+  return {'нуть':'соблазнить','нул':'соблазнил','нула':'соблазнила','нуло':'соблазнило','нули':'соблазнили',
+          'ну':'соблазню','нешь':'соблазнишь','нет':'соблазнит','нем':'соблазним','нете':'соблазните',
+          'нут':'соблазнят','ни':'соблазни','ните':'соблазните'}.get(sexual.group(1))
+ # The root can express an ongoing reaction as well as an unexpected
+ # completed event. Match the regular conjugation and retain person/tense.
+ surprise=re.fullmatch(r'(?P<prefix>[ао]?)хуе(?P<ending>ю|ешь|ет|ем|ете|ют|л[аио]?|ть|ва(?:ть|л[аио]?|ли|ю|ешь|ет|ем|ете|ют)|вш(?:ий|ая|ее|ие|его|ей|ему|им|ими|их|ую))',word)
+ if surprise:
+  ending=surprise.group('ending')
+  if ending.startswith('вш'):return 'обалде'+ending
+  if surprise.group('prefix') and not ending.startswith('ва'):
+   return 'офиге'+ending
+  if ending in {'ю','ешь','ет','ем','ете','ют'} or ending.startswith('ва'):
+   active=ending[2:] if ending.startswith('ва') else ending
+   if active in {'ю','ешь','ет','ем','ете','ют','ть','л','ла','ло','ли'}:
+    return 'обалдева'+active
+  if ending.startswith('л') or ending=='ть':return 'обалде'+ending
+
  if word=='ебка' and after in {'нереальная','жесткая','жёсткая','лютая','сумасшедшая'}:return 'жесть'
  if word=='ебка' and before in {'будет','будут','начнется','начнётся','ожидается'}:
   if not re.search(r'\b(?:секс|постель|интим|партнер|партнёр)\w*\b',source,re.I):return 'жара'
@@ -745,7 +787,7 @@ def _contextual_fallback(source,token,start,morph):
   if word.endswith('дец') and re.search(r'[—–-]\s*$',prefix):return 'конец'
  if re.fullmatch(r'нах[уе][ий]',word):
   motion={'идти','пойти','уйти','уходить','шагать','отправляться','ехать','поехать','уехать','катиться','валить','послать','посылать'}
-  if before and any(p.normal_form in motion for p in morph.parse(before)):return 'прочь'
+  if after in {'отсюда','оттуда','подальше'} or before and any(p.normal_form in motion for p in morph.parse(before)):return 'прочь'
   # A noisy OCR context can misread a single glyph in a motion verb.
   # Recover only a sentence-final direction, with an explicit subject and
   # other evidence of OCR corruption. Ordinary well-read verbs stay intact.
@@ -791,7 +833,8 @@ def _contextual_fallback(source,token,start,morph):
    if adjective:return adjective
  noun=_noun_intent(token,prefix,suffix,morph)
  if noun:
-  replacement=_noun_inflected(noun,prefix,suffix,morph)
+  preferred=('дуралей',) if re.fullmatch(r'долб[оа]еб(?:ы|ов|ам|ами|ах)',word) else ()
+  replacement=_noun_inflected(noun,prefix,suffix,morph,preferred=preferred)
   if replacement:return replacement
  for stem,lemma in (('долбоеб','болван'),('пидар','мерзавец'),('пидор','мерзавец'),
                     ('су','гадина'),('мудак','болван'),('мудил','болван')):
