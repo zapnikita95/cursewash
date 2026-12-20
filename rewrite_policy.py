@@ -1,0 +1,944 @@
+"""Conservative, explicit approvals for optional automatic rewriting.
+
+Model drafts alone are not semantic verification. Unsupported or ambiguous
+cases return None so the existing blur remains in place.
+"""
+from __future__ import annotations
+import json,re
+from pathlib import Path
+from russian_profanity import profanity_spans,normalize_token
+
+ROOT=Path(__file__).resolve().parent
+FEEDBACK=ROOT/'approved_rewrite_feedback.json'
+
+def _normal(value):
+ value=str(value).strip().casefold().replace('ё','е')
+ value=re.sub(r'\s+',' ',value)
+ return re.sub(r'\s*[-–—]\s*','-',value)
+
+def _case_like(replacement, target):
+ if target.isupper():return replacement.upper()
+ if target[:1].isupper() and target[1:].islower():return replacement[:1].upper()+replacement[1:]
+ return replacement
+
+def trusted_replacement(context:str,target:str,feedback_path:Path=FEEDBACK):
+ """Return an independently approved replacement, else None.
+
+ Context-free expletives are supported only in interjection position.
+ Approved phrases are source-bound to the user's explicit correction and
+ apply by text, never by sticker ID or file path.
+ """
+ if not isinstance(context,str) or not isinstance(target,str):return None
+ source=_normal(context);target_norm=_normal(target)
+ if not source or not target_norm or not profanity_spans(target_norm):return None
+ positions=[m.start() for m in re.finditer(re.escape(target_norm),source)]
+ if len(positions)!=1:return None
+ start=positions[0];end=start+len(target_norm)
+ if (start>0 and source[start-1].isalpha()) or (end<len(source) and source[end].isalpha()):return None
+ # This is a general discourse-marker rule, not a sticker-specific mapping.
+ # Do not replace the same sequence when it is embedded as a noun/insult.
+ match=re.fullmatch(r'([а-яё]+)([,!.?…:;]{0,3})',target_norm)
+ if match and match.group(1) in {'бля','блять','блядь'} and start==0:
+  core,punctuation=match.groups();rest=source[end:]
+  if punctuation or (not rest and core=='бля') or re.match(r'^\s*[,!.?…:;]',rest):
+   return {'replacement':_case_like('блин',target.rstrip(',!.?…:;'))+punctuation,'basis':'interjection'}
+ try:
+  data=json.loads(Path(feedback_path).read_text(encoding='utf8'))
+ except (OSError,ValueError,TypeError):return None
+ if data.get('version')!=1 or not isinstance(data.get('entries'),list):return None
+ for item in data['entries']:
+  if not isinstance(item,dict) or not str(item.get('origin','')).startswith('explicit_owner_feedback_'):continue
+  if _normal(item.get('source',''))!=source:continue
+  display=re.sub(r'\s+',' ',str(item.get('replacement','')).strip().casefold())
+  display=re.sub(r'\s*[-–—]\s*','-',display)
+  rewritten=_normal(display)
+  prefix,suffix=source[:start],source[end:]
+  if not rewritten.startswith(prefix) or (suffix and not rewritten.endswith(suffix)):continue
+  finish=len(rewritten)-len(suffix) if suffix else len(rewritten)
+  repl=display[len(prefix):finish].strip()
+  if not repl or profanity_spans(repl) or not re.fullmatch(r'[а-яё]+(?:[ -][а-яё]+){0,2}',repl):continue
+  return {'replacement':_case_like(repl,target),'basis':'owner_approved_phrase'}
+ return None
+
+# Semantic class for insults directed at people. The local model still chooses
+# the wording on the fly; the class rejects unrelated nouns and adjectives.
+_INSULT_STEMS=re.compile(r'(?:пид[оа]рас|пид[оа]р|су(?:к|ч)|муд(?:ак|ил)|долбо[её]б)',re.I)
+_SURPRISE_STEM=re.compile(r'^(?:а|о)ху(?:ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|ева(?:ть|л[аио]?|ли|ю|ешь|ет|ем|ете|ют)|евш(?:ий|ая|ее|ие))$',re.I)
+_SURPRISE_LEMMAS={'обалдеть','удивиться','ошалеть','обомлеть','опешить','остолбенеть','обнаглеть','спятить','очуметь'}
+_INJURY_LEMMAS={'люли','люль','взбучка','трёпка','трепка','оплеуха','тумак','нагоняй','побои'}
+_INSULT_LEMMAS={'гад','гадина','подлец','подонок','мерзавец','мерзавка','негодяй','негодница','прохвост','урод','клоун','хам','злодей','грубиян','жулик','сволочь','балбес','болван','придурок'}
+
+
+# The coarse lexicon intentionally recognizes roots even when the ordinary
+# morphology dictionary does not know the spelling or declension. Match whole
+# noun forms against real proxy paradigms before guessing word boundaries.
+# stem, grammatical proxy lemma, proxy stem, neutral equivalents, class
+_NOUN_FAMILIES=(
+ ('п[ие]зд[оа]бол','болтун','болтун',('болтун','врун','лжец','лгун','брехун','обманщик','пустослов','балабол'),'liar'),
+ ('п[ие]зд[оа]больщик','сапожник','сапожник',('болтун','врун','лжец','лгун','брехун','обманщик','пустослов'),'liar'),
+ ('п[ие]зд[оа]болк','болтушка','болтушк',('болтушка','лгунья','врунья','обманщица'),'liar'),
+ ('(?:херо|хрено)плет','поэт','поэт',('болтун','врун','лжец','лгун','брехун','пустослов'),'liar'),
+ ('п[ие]здеж','нож','нож',('обман','вымысел','враньё','ложь'),'deception'),
+ ('(?:долбо|мудо)еб','клоун','клоун',('болван','балбес','дурак','придурок'),'insult'),
+ ('(?:долбо|мудо)ебк','болтушка','болтушк',('дурочка','глупышка','гадина'),'insult'),
+ ('(?:пид[оа]рас|пид[оа]р|пидр|пид[еэ]раст)','клоун','клоун',('мерзавец','подлец','гад','негодяй'),'insult'),
+ ('(?:мудак|говнюк|педик|п[ие]здюк)','дурак','дурак',('болван','дурак','гад','мерзавец'),'insult'),
+ ('(?:мудозвон|еблан|г[ао]ндон|херо(?:грыз|сос)|хреногрыз)','клоун','клоун',('болван','мерзавец','гад','негодяй'),'insult'),
+ ('уеб','обрубок','обруб',('мерзавец','негодяй','подонок','гад'),'insult'),
+ ('мудил','задира','задир',('болван','дурак','гадина','тупица'),'insult'),
+ ('(?:сук|сучк|сучар|шлюх)','собака','собак',('гадина','мерзавка','негодница','подлянка'),'insult'),
+ ('бляд','медаль','медал',('гадина','мерзавка','негодница'),'insult'),
+ ('(?:хуйл|хуепутал)','хамло','хамл',('хамло','трепло','чучело'),'insult'),
+ ('хуил','задира','задир',('грубиян','хам','гадина'),'insult'),
+ ('(?:жопо|срако)лиз','подхалим','подхалим',('подхалим','льстец','лизоблюд'),'flatterer'),
+ ('(?:жопо|срако)голов','клоун','клоун',('болван','дурак','балбес'),'insult'),
+ ('(?:жопо|срако)рук','сапожник','сапожник',('растяпа','неумеха'),'clumsiness'),
+ ('(?:дро)чегон','клоун','клоун',('бездельник','лодырь'),'insult'),
+ ('(?:хуй|хер)н','земля','земл',('ерунда','чушь','фигня','дрянь'),'nonsense'),
+ ('(?:херовин|залуп|манд)','малина','малин',('дрянь','ерунда','гадость'),'nonsense'),
+ ('говн','барахло','барахл',('барахло','дерьмо','дрянь'),'nonsense'),
+ ('п[ие]здец','клоун','клоун',('кошмар','ужас','конец','крах'),'disaster'),
+ ('похуизм','оптимизм','оптимизм',('равнодушие','безразличие'),'indifference'),
+ ('похуист','оптимист','оптимист',('пофигист','равнодушный'),'indifference'),
+ ('расп[ие]здя','разгильдяй','разгильдя',('разгильдяй','лентяй','балбес'),'insult'),
+ ('(?:долбо|мудо)ебин','малина','малин',('тупица','гадина','дурак'),'insult'),
+ ('ебланищ','чудище','чудищ',('чучело','чудище','тупица'),'insult'),
+ ('п[ие]здохлюп','клоун','клоун',('болван','нытик','гад'),'insult'),
+ ('п[ие]дераст','клоун','клоун',('мерзавец','подлец','негодяй'),'insult'),
+ ('ху','край','кра',('фиг','черт','член'),'anatomy'),
+ ('хер','клоун','клоун',('фиг','черт'),'expletive'),
+ ('подъеб','клоун','клоун',('подкол','выпад'),'mockery'),
+ ('(?:подъ|под)ебк','болтушка','болтушк',('подколка','насмешка'),'mockery'),
+ ('заеб','клоун','клоун',('бзик','каприз'),'fixation'),
+ ('заебк','болтушка','болтушк',('заморочка','прихоть'),'fixation'),
+ ('выебк','болтушка','болтушк',('выходка','выкрутас'),'showing_off'),
+ ('разъеб','клоун','клоун',('разнос','разгром'),'destruction'),
+ ('ебк','болтушка','болтушк',('близость','возня','жесть','мощь'),'activity'),
+ ('п[ие]здоблядств','барахло','барахл',('безобразие','бесчинство'),'nonsense'),
+ ('залупоглази','здание','здани',('косоглазие','кривой взгляд'),'appearance'),
+ ('спермобак','бак','бак',('резервуар','бак'),'container'),
+ ('спермоглот','клоун','клоун',('глотатель','пошляк'),'activity'),
+ ('спермоед','клоун','клоун',('едок','пошляк'),'activity'),
+ ('спермослив','клоун','клоун',('слив','отстойник'),'container'),
+ ('спермоприемник','сапожник','сапожник',('приемник','резервуар'),'container'),
+ ('сперможор','клоун','клоун',('обжора','едок'),'activity'),
+ ('спермолиз','клоун','клоун',('лизоблюд','пошляк'),'insult'),
+)
+_NOUN_DIMENSIONS=frozenset({'sing','plur','nomn','gent','datv','accs','ablt','loct','voct','gen2','loc2'})
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _noun_patterns(morph):
+ # Derive endings and alternatives from ordinary dictionary words. This also
+ # handles fleeting vowels (уёб-ок/ка, пизд-ец/ца) and ambiguous genitive vs.
+ # animate accusative, instead of treating the obscene surface as a name.
+ families=[]
+ for stem,proxy,prefix,lemmas,category in _NOUN_FAMILIES:
+  suffixes={}
+  for parsed in morph.parse(proxy):
+   if parsed.tag.POS!='NOUN' or parsed.normal_form!=proxy:continue
+   for form in parsed.lexeme:
+    word=form.word.replace('ё','е')
+    if not word.startswith(prefix):continue
+    features=frozenset(form.tag.grammemes)&_NOUN_DIMENSIONS
+    if not features:continue
+    suffixes.setdefault(word[len(prefix):],set()).add(features)
+  if suffixes:
+   endings='|'.join(re.escape(x) for x in sorted(suffixes,key=len,reverse=True))
+   families.append((re.compile(r'(?:'+stem+r')(?P<ending>'+endings+r')$'),suffixes,lemmas,category))
+ return families
+
+
+@lru_cache(maxsize=512)
+def _noun_form(token,morph):
+ word=token.casefold().replace('ё','е')
+ for pattern,suffixes,lemmas,category in _noun_patterns(morph):
+  match=pattern.fullmatch(word)
+  if match:
+   allowed=set(lemmas)
+   if category=='insult':allowed.update(_INSULT_LEMMAS)
+   return category,lemmas,frozenset(allowed),tuple(sorted(suffixes[match.group('ending')],key=lambda tags:(
+    # Prefer nominative when the OCR text has no grammatical context.
+    'nomn' not in tags,'gent' not in tags,'accs' not in tags,tuple(sorted(tags)))))
+ return None
+
+
+
+def _noun_intent(token,prefix,suffix,morph):
+ form=_noun_form(token,morph)
+ if not form:return None
+ word=token.casefold().replace('ё','е')
+ # These whole words often serve as interjections rather than nouns. The
+ # existing contextual rules for them retain priority over declension.
+ if word in {'блядь','сука'}:
+  if (not re.search(r'[а-яё]',prefix+suffix,re.I) or suffix.lstrip().startswith((',', '!', '?')) or
+      re.search(r'\b(?:ч[её]|что|ну|да)\W*$',prefix,re.I)):return None
+ if form[0]=='disaster' and word in {'пиздец','пездец'}:
+  previous=re.search(r'([а-яё]+)\W*$',prefix,re.I)
+  if not previous or not any(p.tag.POS=='ADJF' for p in morph.parse(previous.group(1))):return None
+ return form
+
+
+def _noun_matching(replacement,form,morph):
+ if not form or not re.fullmatch(r'[а-яё]+',replacement,re.I):return False
+ _,_,allowed,features=form
+ return any(parsed.tag.POS=='NOUN' and parsed.normal_form.replace('ё','е') in {w.replace('ё','е') for w in allowed} and
+            any(set(f)<=set(parsed.tag.grammemes) for f in features)
+            for parsed in morph.parse(replacement))
+
+
+def _noun_inflected(form,prefix,suffix,morph,preferred=()):
+ """Keep the grammatical role and inflect a valid semantic alternative."""
+ from censor_rewrite import _agreement_mismatch,_contextual_syntax_mismatch,_known_checker
+ checker=_known_checker()
+ _,lemmas,allowed,features=form
+ previous=re.search(r'([а-яё]+)\W*$',prefix,re.I)
+ # Only unambiguous prepositions constrain an otherwise ambiguous ending.
+ gov={'к':'datv','ко':'datv','без':'gent','для':'gent','из':'gent','от':'gent',
+      'до':'gent','у':'gent','после':'gent','против':'gent','около':'gent',
+      'над':'ablt','перед':'ablt','при':'loct','о':'loct','об':'loct'}
+ required=gov.get(previous.group(1).casefold()) if previous else None
+ selected=tuple(f for f in features if required in f) if required else features
+ if not selected:selected=features
+ for lemma in dict.fromkeys((*preferred,*lemmas)):
+  if lemma.replace('ё','е') not in {word.replace('ё','е') for word in allowed}:continue
+  for parsed in morph.parse(lemma):
+   if parsed.tag.POS!='NOUN' or parsed.normal_form.replace('ё','е')!=lemma.replace('ё','е'):continue
+   for f in selected:
+    inflected=parsed.inflect(set(f))
+    if not inflected:continue
+    candidate=inflected.word
+    if ((checker is None or checker(candidate)) and not profanity_spans(candidate) and _noun_matching(candidate,form,morph) and
+        not _agreement_mismatch(prefix,candidate) and
+        not _contextual_syntax_mismatch(candidate,suffix)):
+     return candidate
+ return None
+
+
+def _repair_noun_candidate(replacement,form,prefix,suffix,morph):
+ # The model often proposes the right lemma in nominative instead of the
+ # required genitive/accusative. Repair only a dictionary synonym of the
+ # source noun's semantic family; leave format/profanity errors rejected.
+ if not form or not re.fullmatch(r'[а-яё]+',replacement,re.I):return None
+ preferred=[p.normal_form for p in morph.parse(replacement)
+            if p.tag.POS=='NOUN' and p.normal_form.replace('ё','е') in {word.replace('ё','е') for word in form[2]}]
+ if not preferred:return None
+ return _noun_inflected(form,prefix,suffix,morph,preferred=preferred)
+
+
+def _correct_ocr_adjective_tail(token):
+ """Repair common OCR split of й and a terminal punctuation digit."""
+ token=re.sub(r'(?<=[а-яё])\d{1,2}$','',token,flags=re.I)
+ return re.sub(r'([ыи])ь[иы]$',lambda m:m.group(1)+'й',token,flags=re.I)
+
+def _correct_noisy_surprise(token):
+ """Repair at most two inserted OCR characters in known inflected stems."""
+ endings=('ел','ела','ело','ели','еть','ею','еешь','еет','еем','еете','еют',
+          'евать','евал','евала','евало','евали','еваю','еваешь','евает',
+          'еваем','еваете','евают','евший','евшая','евшее','евшие')
+ if 'ху' not in token or len(token)<4:return token
+ candidates=[lead+'ху'+ending for lead in ('а','о') for ending in endings]
+ def distance(a,b):
+  prev=list(range(len(b)+1))
+  for i,x in enumerate(a,1):
+   row=[i]
+   for j,y in enumerate(b,1):row.append(min(row[-1]+1,prev[j]+1,prev[j-1]+(0 if x==y else 2)))
+   prev=row
+  return prev[-1]
+ scores=[(distance(token,c),c) for c in candidates]
+ best=min(x[0] for x in scores);winners=[c for d,c in scores if d==best]
+ return winners[0] if best<=2 and len(winners)==1 else token
+
+
+_ADJECTIVE_ROOTS=(
+ (r'(?:хуев|херов)',('паршивый','плохой')),
+ (r'охуенн',('отличный','потрясающий')),
+ (r'(?:ебанут|п[ие]зданут)',('чокнутый','сумасшедший')),
+ (r'(?:ебан|ебуч|блядск|мудацк|долбоебск)',('дурацкий','глупый')),
+ (r'выебист',('дерзкий','заносчивый')),
+ (r'(?:жопо|срако)рук',('неумелый','неловкий')),
+ (r'хуекрыл',('чудной','странный')),
+ (r'уебищн',('уродливый','страшный')),
+ (r'(?:сук|суч)ин',('гадский','негодяйский')),
+ (r'п[ие]зжен(?:н)?',('краденый','ворованный')),
+)
+_ADJECTIVE_ENDING=r'(?:ый|ий|ая|ое|ее|ые|ие|ого|его|ой|ей|ому|ему|ым|им|ыми|ими|ых|их|ую|юю|ом|ем)'
+
+def _adjective_fallback(token,prefix,suffix,morph):
+ from censor_rewrite import _agreement_mismatch
+ word=token.casefold().replace('ё','е')
+ for stem,choices in _ADJECTIVE_ROOTS:
+  if not re.fullmatch(stem+_ADJECTIVE_ENDING,word):continue
+  # The source analyser normally identifies inflected endings even for
+  # unregistered words. Preserve the grammatical dimensions, then validate
+  # with the actual adjacent noun when the source has one.
+  right=re.match(r'^\s+([а-яё]+)',suffix,re.I)
+  for lemma in choices:
+   candidate=_inflected_like(morph,token,lemma,'ADJF')
+   if (candidate and not _agreement_mismatch(prefix,candidate) and
+       (not right or not _agreement_mismatch(candidate+' ',right.group(1)))):
+    return candidate
+ return None
+
+
+def _compact_intensified_impersonal(prefix,replacement):
+ """Avoid inserting a dative pronoun after an intensifier."""
+ if not re.search(r'(?:абсолютно|совсем|совершенно|полностью|крайне)\s+$',prefix,re.I):return replacement
+ match=re.fullmatch(r'мне\s+(вс[её]\s+равно|безразлично|плевать)',replacement,re.I)
+ return match.group(1) if match else replacement
+
+
+
+def _emit_diagnostic(callback,reason,**fields):
+ """Emit bounded metadata only; never let a diagnostic sink break censorship."""
+ if callback is not None:
+  try:callback(dict(stage='semantic',reason=reason,**fields))
+  except Exception:pass
+
+
+def _safe_reason(value):
+ # validate_draft's unknown-word reason includes literal content; omit it.
+ code=str(value).split(':',1)[0]
+ return code if re.fullmatch(r'[a-z_]{1,60}',code) else 'unknown_reason'
+
+
+_TRANSLITERATION = {
+ 'shch':'щ','sch':'щ','zh':'ж','kh':'х','ch':'ч','sh':'ш','yo':'ё','yu':'ю','ya':'я',
+ 'ts':'ц','ye':'е','a':'а','b':'б','c':'ц','d':'д','e':'е','f':'ф','g':'г',
+ 'h':'х','i':'и','j':'й','k':'к','l':'л','m':'м','n':'н','o':'о','p':'п','q':'к',
+ 'r':'р','s':'с','t':'т','u':'у','v':'в','w':'в','x':'кс','y':'й','z':'з'
+}
+_TRANSLITERATE = re.compile('|'.join(sorted(_TRANSLITERATION,key=len,reverse=True)))
+
+
+def _clean_context_part(match):
+ part=match.group()
+ if re.search(r'[А-Яа-яЁё]',part):
+  return normalize_token(part) if re.search(r'[A-Za-z0-9]',part) else part.casefold()
+ if profanity_spans(part) and re.fullmatch(r'[A-Za-z]+',part):
+  return _TRANSLITERATE.sub(lambda m:_TRANSLITERATION[m.group()],part.casefold())
+ return part.casefold()
+
+
+def _inflected_like(morph,source,lemma,pos):
+ """Use only the source's grammatical form, never guess a new situation."""
+ dimensions={'sing','plur','nomn','gent','datv','accs','ablt','loct','masc','femn','neut'}
+ for original in morph.parse(source):
+  if original.tag.POS!=pos:continue
+  grammemes=set(original.tag.grammemes)&dimensions
+  if not grammemes:continue
+  for base in morph.parse(lemma):
+   if base.tag.POS!=pos:continue
+   inflected=base.inflect(grammemes)
+   if inflected:return inflected.word
+ return None
+
+
+
+_SINGLE_HIT_LEMMAS={'ударить','врезать','огреть','двинуть','шарахнуть','стукнуть','треснуть',
+                    'шлепнуть','шлёпнуть','вмазать','влепить','садануть','вдарить','приложить'}
+_BEATING_LEMMAS={'побить','избить','отлупить','отдубасить','отколошматить','взгреть','всыпать'}
+_FUTURE_ENDINGS={
+ 'у':{'sing','1per'},'ешь':{'sing','2per'},'ет':{'sing','3per'},
+ 'ем':{'plur','1per'},'ете':{'plur','2per'},'ут':{'plur','3per'},
+ 'ишь':{'sing','2per'},'ит':{'sing','3per'},'им':{'plur','1per'},
+ 'ите':{'plur','2per'},'ят':{'plur','3per'}
+}
+_PAST_GENDERS={'':{'sing','masc'},'а':{'sing','femn'},'о':{'sing','neut'},'и':{'plur'}}
+_ATTACK_STEMS=(
+ ('direct',r'(?:у|въ)еб'),
+ ('single',r'(?:уебн|ебан|п[ие]здан|п[ие]здякн)'),
+ ('beating',r'отп[ие]зд'),
+)
+
+
+def _attack_form(token):
+ """Recognize the verb morphology of physical-aggression expressions.
+
+ Obscene colloquialisms are often tagged as names/nouns by pymorphy, so
+ derive the regular conjugation from the source ending before checking the
+ standard Russian replacement against the morphological analyser.
+ """
+ word=token.casefold().replace('ё','е')
+ for family,stem in _ATTACK_STEMS:
+  if family=='beating' and word==r'отпизжу':
+   return family,'VERB',{'futr','indc','sing','1per'}
+  match=re.fullmatch(stem+r'(.*)',word)
+  if not match:continue
+  ending=match.group(1)
+  if ending in _FUTURE_ENDINGS:
+   return family,'VERB',{'futr','indc'}|_FUTURE_ENDINGS[ending]
+  past=re.fullmatch(r'(?:ал|ул|ил)([аои]?)',ending)
+  if past:return family,'VERB',{'past','indc'}|_PAST_GENDERS[past.group(1)]
+  if ending in ('ать','нуть','уть','ить'):
+   return family,'INFN',set()
+  if ending in ('и','ни','ите','ните'):
+   return family,'VERB',{'impr','plur' if ending.endswith('те') else 'sing'}
+ return None
+
+
+def _attack_intent(source,token,start,morph):
+ """Identify a strike, avoiding ambiguous motion, speech and consumption."""
+ form=_attack_form(token)
+ if not form:return None
+ family,_,features=form
+ prefix=source[:start];suffix=source[start+len(token):]
+ before=re.findall(r'[а-яё]+',prefix,re.I)
+ after=re.findall(r'[а-яё]+',suffix,re.I)
+ lower=[w.casefold() for w in after]
+ # A destination changes the sense of a verb such as уебать/уебал.
+ if lower and lower[0] in {'домой','отсюда','оттуда','туда','сюда','назад','прочь','подальше','наверх','вниз','вперед','вперёд'}:return None
+ if family=='beating':return ('beating',form)
+ if lower and lower[0] in {'кофе','кофейку','чаю','чай','пива','водки','стопку','рюмку','слово','фразу','шутку','правду'}:return None
+ instruments={'метла','палка','кулак','рука','нога','ботинок','бутылка','кирпич','дубинка','ремень','прут','лопата','сковородка','молоток','камень','стул'}
+ instrument=False
+ for word in lower[:3]:
+  if any(p.normal_form in instruments and p.tag.case=='ablt' for p in morph.parse(word)):
+   instrument=True;break
+ # A direct target, or the immediate-threat construction, establishes the
+ # object's role even if OCR loses the following word or reads «как» poorly.
+ person_targets={'тебя','его','ее','её','вас','их','ему','ей','тебе','вам','им','меня','мне'}
+ human_target=bool(set(lower[:2]+[w.casefold() for w in before[-2:]])&person_targets)
+ imminent=bool(set(w.casefold() for w in before[-3:])&{'ща','щас','сейчас','как','щаз'})
+ if instrument:return ('instrument_hit',form)
+ if human_target or imminent:return ('hit',form)
+ # Non-reflexive future уебу/уебёт etc. normally denotes a strike when
+ # no explicit destination occurs. This is safe even in short captions.
+ if family=='direct' and 'futr' in features:return ('hit',form)
+ return None
+
+
+def _attack_matching(replacement,intent,morph):
+ if not intent or not re.fullmatch(r'[а-яё]+',replacement,re.I):return False
+ kind,(_,pos,features)=intent
+ lemmas=_BEATING_LEMMAS if kind=='beating' else _SINGLE_HIT_LEMMAS
+ return any(p.normal_form in lemmas and p.tag.POS==pos and features<=set(p.tag.grammemes)
+            for p in morph.parse(replacement))
+
+
+def _attack_fallback(intent,morph):
+ kind,(_,pos,features)=intent
+ choices={
+  'instrument_hit':('огреть','ударить','стукнуть'),
+  'hit':('врезать','ударить','стукнуть'),
+  'beating':('побить','избить','отлупить')
+ }[kind]
+ for lemma in choices:
+  if pos=='INFN':
+   if _attack_matching(lemma,intent,morph):return lemma
+   continue
+  for parsed in morph.parse(lemma):
+   if parsed.tag.POS!='INFN' or parsed.tag.aspect!='perf':continue
+   inflected=parsed.inflect(features)
+   if inflected and _attack_matching(inflected.word,intent,morph):return inflected.word
+ return None
+
+
+
+_PRAISE_LEMMAS={'крутой','отличный','прекрасный','замечательный','классный','шикарный',
+                'великолепный','потрясающий','хороший','славный','чудесный','красивый','обалденный'}
+_PRAISE_SHORT={'':{'masc','sing'},'а':{'femn','sing'},'о':{'neut','sing'},'ы':{'plur'}}
+_PRAISE_STEM=re.compile(r'^п[ие]здат(?:еньк)?',re.I)
+
+
+
+def _ordinary_verb_fallback(token,morph):
+ """Recover meaning and regular verbal endings for frequent vulgar actions."""
+ word=token.casefold().replace('ё','е')
+ reflexive=re.fullmatch(r'выебнул(ся|ась|ось|ись)',word)
+ if reflexive:return {'ся':'покрасовался','ась':'покрасовалась','ось':'покрасовалось','ись':'покрасовались'}[reflexive.group(1)]
+ if word=='съебнется':return 'смоется'
+ if word=='спизжу':return 'украду'
+ if word=='ебошит':return 'работает'
+ for stem,lemma in ((r'спизд','украсть'),(r'наеб','обмануть'),(r'проеб','потерять'),
+                    (r'(?:у|за|от)ебош','ударить'),(r'ебн','ударить')):
+  match=re.fullmatch(stem+r'(.*)',word)
+  if not match:continue
+  ending=match.group(1)
+  if ending in ('ать','нуть','ить'):return lemma
+  past=re.fullmatch(r'(?:ал|ул|ил)([аои]?)',ending)
+  features={'past','indc'}|_PAST_GENDERS[past.group(1)] if past else None
+  if ending in _FUTURE_ENDINGS:features={'futr','indc'}|_FUTURE_ENDINGS[ending]
+  if ending in ('и','ни','ите','ните'):features={'impr','plur' if ending.endswith('те') else 'sing'}
+  if not features:continue
+  for parsed in morph.parse(lemma):
+   if parsed.tag.POS!='INFN':continue
+   inflected=parsed.inflect(features)
+   if inflected:return inflected.word
+ return None
+
+
+def _praise_form(token,prefix,morph):
+ """Identify positive evaluative predicates without relying on rude lexemes
+ in the morphology dictionary (which often tags them as proper nouns).
+ """
+ word=token.casefold().replace('ё','е')
+ short=re.fullmatch(r'п[ие]здат([аоы]?)',word)
+ if short:
+  ending=short.group(1)
+  if ending=='о':
+   previous=re.search(r'([а-яё]+)\W*$',prefix,re.I)
+   if previous and previous.group(1).casefold() not in {'оно','это','всё','все'}:
+    forms=morph.parse(previous.group(1))
+    neuter=any(p.tag.gender=='neut' and p.tag.case=='nomn' for p in forms)
+    if not neuter:return ('ADVB',())
+  return ('ADJS',(frozenset(_PRAISE_SHORT[ending]),))
+ if not re.fullmatch(r'п[ие]здат(?:еньк)?(?:ый|ий|ая|ое|ее|ые|ие|ого|его|ой|ей|ому|ему|ым|им|ыми|ими|ых|их|ую|юю|ом|ем)',word):
+  return None
+ dimensions={'sing','plur','nomn','gent','datv','accs','ablt','loct','masc','femn','neut'}
+ forms=tuple(frozenset(set(p.tag.grammemes)&dimensions) for p in morph.parse(word) if p.tag.POS=='ADJF')
+ return ('ADJF',forms) if forms else None
+
+
+def _praise_matching(replacement,form,morph):
+ if not form or not re.fullmatch(r'[а-яё]+',replacement,re.I):return False
+ pos,features=form
+ if pos=='ADVB':
+  return replacement.casefold() in {'отлично','здорово','классно','прекрасно','шикарно','замечательно','круто'}
+ return any(p.normal_form in _PRAISE_LEMMAS and p.tag.POS==pos and
+            any(feature<=set(p.tag.grammemes) for feature in features)
+            for p in morph.parse(replacement))
+
+
+def _praise_fallback(form,morph):
+ pos,features=form
+ if pos=='ADVB':return 'отлично'
+ for lemma in ('крутой','хороший','прекрасный','шикарный'):
+  for parsed in morph.parse(lemma):
+   if parsed.tag.POS!='ADJF':continue
+   for feature in features:
+    inflected=parsed.inflect(set(feature)|{pos})
+    if inflected and _praise_matching(inflected.word,form,morph):return inflected.word
+ return None
+
+
+_TOKEN_WORD=re.compile(r'[А-Яа-яЁёA-Za-z0-9]+')
+_SHORT_CLEAN={'я','мы','ты','вы','он','она','оно','и','а','но','не','ни','в','на','к','ко','с','со','о','об','у','от','до','за','по','из','ль','ли','бы','же','как','что','где','кто','чем'}
+
+
+def _recognized_profane_word(word,morph):
+ """Only a complete lexical/morphological form can anchor a merged split."""
+ if not profanity_spans(word):return False
+ return (bool(_noun_form(word,morph)) or bool(_ordinary_verb_fallback(word,morph)) or
+         bool(re.fullmatch(r'заебал(?:[аио]?|ся|ась|ось|ись)|заебывал[аио]?|[её]бн(?:ешься|ется|емся|етесь|утся)',word,re.I)) or
+         morph.word_is_known(word) or bool(_praise_form(word,'',morph)) or bool(_attack_form(word)) or
+         bool(_SURPRISE_STEM.fullmatch(word)) or
+         bool(re.fullmatch(r'п[ие]здюл(?:я|ей|и|ям|ями|ях)|(?:на|по)?ху[ий]|бля(?:ть|дь)?|епт|ёпт|долбо[её]б(?:ы|а|у|ом|ов|ам|ами|ах)?',word,re.I)))
+
+
+def _split_merged_token(token,morph):
+ """Restore uniquely identifiable word boundaries in a run of OCR letters.
+
+ The detector operates on the original token; this step only identifies
+ lexical boundaries for semantics. It cannot invent absent source words.
+ One stray character between established words is recoverable only when
+ an exact split failed and the adjacent known word is a connector.
+ """
+ from functools import lru_cache
+ if not re.fullmatch(r'[А-Яа-яЁё]{6,80}',token):return None
+ lower=token.casefold()
+ if _recognized_profane_word(lower,morph):return None
+ n=len(token)
+ @lru_cache(None)
+ def kind(start,end):
+  word=lower[start:end]
+  if profanity_spans(word):return 'profane' if _recognized_profane_word(word,morph) else None
+  if len(word)<3:return 'clean' if word in _SHORT_CLEAN else None
+  if not morph.word_is_known(word):return None
+  # Names/abbreviations frequently create false partitions of OCR runs
+  # (e.g. a name inflection and a profanity, or stray abbreviation).
+  disallowed={'Abbr','Name','Surn','Patr','Orgn','Geox'}
+  return 'clean' if any(not (set(p.tag.grammemes)&disallowed) for p in morph.parse(word)) else None
+ @lru_cache(None)
+ def solve(index,noise_left):
+  if index==n:return [((),False)]
+  results=[]
+  for end in range(index+1,min(n,index+40)+1):
+   category=kind(index,end)
+   if not category:continue
+   for tail,noise in solve(end,noise_left):
+    if len(tail)<13:results.append((((index,end,category),)+tail,noise))
+   if noise_left and end+1<n:
+    # A misplaced punctuation OCR fragment between recognized words can
+    # create one stray letter. Only allow it before a known connector.
+    for tail,noise in solve(end+1,False):
+     if tail and len(tail)<13 and lower[tail[0][0]:tail[0][1]] in {'как','что','или','не','но','и','а'}:
+      results.append((((index,end,category),)+tail,True))
+  # Bound ambiguity and rank by the fewest restored tokens, then fewer
+  # very short fragments. Do not select arbitrarily between ties.
+  if not results:return []
+  def rank(item):return (len(item[0]),sum(end-start<=2 and lower[start:end] not in {'я','мы','ты','вы','он'} for start,end,_ in item[0]))
+  best=min(rank(r) for r in results)
+  return [r for r in results if rank(r)==best][:12]
+ for noise_allowed in (False,True):
+  candidates=[]
+  for parts,noise in solve(0,noise_allowed):
+   if len(parts)<2 or not {'profane','clean'}<={p[2] for p in parts}:continue
+   candidates.append((tuple(token[a:b] for a,b,_ in parts),noise))
+  candidates=list(dict.fromkeys(candidates))
+  if len(candidates)==1:return candidates[0]
+  if len(candidates)>1:return None
+ return None
+
+
+def _phrase_group(context,target,*,proposer,diagnostic,allow_fallback):
+ """Rewrite individual obscenities and preserve every already-readable word."""
+ from censor_rewrite import validate_phrase_preservation
+ words=list(_TOKEN_WORD.finditer(target))
+ if not (2<=len(words)<=14) or len(target)>100:return None
+ if not any(profanity_spans(m.group()) for m in words):return None
+ pieces=[];position=0
+ for match in words:
+  pieces.append(target[position:match.start()])
+  original=match.group()
+  if profanity_spans(original):
+   choice=guarded_model_replacement(context,original,proposer=proposer,diagnostic=diagnostic,allow_fallback=allow_fallback)
+   if not choice:return None
+   pieces.append(choice['replacement'])
+  else:pieces.append(original)
+  position=match.end()
+ pieces.append(target[position:])
+ combined=''.join(pieces).strip()
+ if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ ,.!?…:;—–-]+[А-Яа-яЁё]+){0,13}[!?.,…:;]{0,3}',combined) or len(combined)>100:
+  return None
+ if profanity_spans(combined) or validate_phrase_preservation(target,combined):return None
+ return combined
+
+
+def _contextual_fallback(source,token,start,morph):
+ """Conservative grammatical equivalents for common discourse functions.
+
+ Used only after a model cannot produce a vetted option. Unlike a file/phrase
+ lookup, these rules apply to word classes, inflections and nearby syntax.
+ """
+ prefix=source[:start];suffix=source[start+len(token):]
+ previous=re.search(r'([а-яё]+)\W*$',prefix,re.I)
+ following=re.match(r'^\W*([а-яё]+)',suffix,re.I)
+ before=previous.group(1).casefold() if previous else ''
+ after=following.group(1).casefold() if following else ''
+ bare=not re.search(r'[а-яёa-z0-9]',prefix+suffix,re.I)
+ word=token.casefold().replace('ё','е')
+ praise=_praise_form(token,prefix,morph)
+ if praise:
+  replacement=_praise_fallback(praise,morph)
+  if replacement:return replacement
+ attack=_attack_intent(source,token,start,morph)
+ if attack:
+  replacement=_attack_fallback(attack,morph)
+  if replacement:return replacement
+ # Directional and interrogative particles use the same semantic class
+ # across softened and original spellings of the detected root.
+ if word in {'хули','хуле'}:return 'зачем' if after in {'ты','вы','мне','тебе','нам','вам'} else 'почему'
+ if word in {'нихера','нифига'}:return 'ничего'
+ if word in {'нахер','нахрен'}:return 'прочь' if before else 'к чёрту'
+ if word in {'похер','похрен'}:return 'плевать' if after=='на' else 'всё равно'
+ if word in {'хера','хуя'} and before in {'какого','каких'}:return 'чёрта'
+ if word in {'хуй','хер','хрен'} and after=='с':return 'фиг'
+ if word=='еб' and bare:return 'блин'
+ if word=='ебись':return 'разбирайся'
+ if word=='сукин':return 'поганый'
+ if bare:
+  # Isolated exclamatory captions use ordinary Russian reactions.
+  if re.fullmatch(r'п[ие]зд(?:а|ец)',word):return 'капец'
+  if word in {'бля','блять','блядь','епт'}:return 'блин'
+  if word in {'ебать','еба'}:return 'офигеть'
+  if re.fullmatch(r'(?:на|по|от|за)?ху[ий]',word):
+   return {'нахуй':'к чёрту','нахуи':'к чёрту','похуй':'всё равно','похуи':'всё равно',
+           'хуй':'фиг','хуи':'фиг'}.get(word)
+ if word=='бля' or (word in {'блять','блядь'} and (prefix.endswith(', ') or suffix.lstrip().startswith((',', '!','?')) or before==word or after==word or before in {'чё','че','что','ну','да'})):return 'блин'
+ if re.fullmatch(r'п[ие]зд(?:а|ец)',word):
+  if after=='как':return 'капец'
+  if before in {'мне','тебе','ему','ей','нам','вам','им','всем'}:return 'конец'
+ if re.fullmatch(r'нах[уе][ий]',word):
+  motion={'идти','пойти','уйти','уходить','шагать','отправляться','ехать','поехать','уехать','катиться','валить','послать','посылать'}
+  if before and any(p.normal_form in motion for p in morph.parse(before)):return 'прочь'
+  # A noisy OCR context can misread a single glyph in a motion verb.
+  # Recover only a sentence-final direction, with an explicit subject and
+  # other evidence of OCR corruption. Ordinary well-read verbs stay intact.
+  left_words=re.findall(r'[а-яё]+',prefix.casefold())
+  if not after and len(left_words)>=3 and left_words[-2] in {'я','ты','он','она','мы','вы','они'}:
+   noisy=any(len(part)>=4 and not morph.word_is_known(part) for part in left_words[:-2])
+   if noisy:
+    normalized=before.replace('ё','е')
+    for lemma in motion:
+     for form in morph.parse(lemma)[0].lexeme:
+      other=form.word.replace('ё','е')
+      if form.tag.POS=='VERB' and len(other)==len(normalized) and sum(a!=b for a,b in zip(other,normalized))==1:
+       return 'прочь'
+  if before in {'кто','что','где','куда','какой','какая','какие','какое','чего','почему','когда','как','зачем'}:return 'вообще'
+  if after in {'это','нужно','надо','зачем','тебе','вам','нам','мне','ему','ей'}:return 'зачем'
+ if re.fullmatch(r'пох[уе][ий]',word):
+  if after=='на':return 'плевать'
+  if bare or before in {'мне','тебе','ему','ей','нам','вам','им','абсолютно','совсем','совершенно','полностью'}:return 'всё равно'
+ if _SURPRISE_STEM.fullmatch(word):
+  return 'офиг'+word[3:]
+ if re.fullmatch(r'ебн(?:ешься|ется|емся|етесь|утся)',word):
+  agreement={'ешься':'офигеешь','ется':'офигеет','емся':'офигеем','етесь':'офигеете','утся':'офигеют'}
+  return agreement.get(word[3:])
+ if re.fullmatch(r'п[ие]здюл(?:ей|и|ям|ями|ях)',word):return 'люл'+word[6:]
+ if word.startswith(('заебал','заебывал')):
+  tired=re.fullmatch(r'заебал(ся|ась|ось|ись)',word)
+  if tired:return {'ся':'устал','ась':'устала','ось':'устало','ись':'устали'}[tired.group(1)]
+  fed_up=re.fullmatch(r'заебал([аио]?)',word)
+  if fed_up:return 'достал'+fed_up.group(1)
+ verb=_ordinary_verb_fallback(token,morph)
+ if verb:return verb
+ stolen=re.fullmatch(r'п[ие]зжен(?:н)?('+_ADJECTIVE_ENDING+r')',word)
+ if stolen:
+  replacement='краден'+stolen.group(1)
+  if morph.word_is_known(replacement):return replacement
+ adjective=_adjective_fallback(token,prefix,suffix,morph)
+ if adjective:return adjective
+ for stem,lemma in (('ебанут','чокнутый'),('ебуч','дурацкий'),('ебан','дурацкий'),('выебист','дерзкий')):
+  if word.startswith(stem):
+   adjective=_inflected_like(morph,token,lemma,'ADJF')
+   if adjective:return adjective
+ noun=_noun_intent(token,prefix,suffix,morph)
+ if noun:
+  replacement=_noun_inflected(noun,prefix,suffix,morph)
+  if replacement:return replacement
+ for stem,lemma in (('долбоеб','болван'),('пидар','мерзавец'),('пидор','мерзавец'),
+                    ('су','гадина'),('мудак','болван'),('мудил','болван')):
+  if word.startswith(stem) and _INSULT_STEMS.search(word):
+   noun=_inflected_like(morph,token,lemma,'NOUN')
+   if noun:return noun
+ return None
+
+
+def _approved_fallback(source,token,start,morph):
+ """The fallback is subject to the same lexical and local syntax checks."""
+ from censor_rewrite import validate_draft,_known_checker,_agreement_mismatch,_adjacent_finite_verbs,_contextual_syntax_mismatch,_rhymed_pair
+ candidate=_contextual_fallback(source,token,start,morph)
+ if not candidate:return None
+ checker=_known_checker()
+ if checker is None or validate_draft(token,candidate,word_is_known=checker):return None
+ if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+){0,2}',candidate):return None
+ prefix,suffix=source[:start],source[start+len(token):]
+ if _agreement_mismatch(prefix,candidate.split()[0]) or _adjacent_finite_verbs(prefix,candidate) or _contextual_syntax_mismatch(candidate,suffix):return None
+ result=prefix+candidate+suffix
+ if _rhymed_pair(source) and not _rhymed_pair(result):return None
+ return candidate
+
+
+
+def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=None,allow_fallback=None):
+ """Choose an adjustable, validated replacement with contextual recovery.
+
+ Custom proposers are evaluated without fallback by default; a production
+ call recovers using the linguistic rules when the local model cannot help.
+ """
+ import time
+ started=time.monotonic()
+ if allow_fallback is None:allow_fallback=proposer is None
+ def report(reason,**fields):
+  _emit_diagnostic(diagnostic,reason,elapsed_s=round(time.monotonic()-started,3),**fields)
+ def stopped(reason,**fields):
+  report(reason,**fields)
+  return None
+ if not isinstance(context,str) or not isinstance(target,str):return stopped('invalid_input')
+ bits=re.findall(r'[А-Яа-яЁёA-Za-z0-9]+',target)
+ if not bits:return stopped('invalid_target_format')
+ if len(bits)>1:
+  combined=_phrase_group(context,target,proposer=proposer,diagnostic=diagnostic,allow_fallback=allow_fallback)
+  if not combined:return stopped('group_member_unresolved',tokens=len(bits))
+  report('group_accepted',tokens=len(bits))
+  return {'replacement':combined,'basis':'contextual_group'}
+ original_token=bits[0]
+ try:
+  from censor_rewrite import _morph
+  restored=_split_merged_token(original_token,_morph())
+ except (ImportError,RuntimeError,OSError):restored=None
+ if restored:
+  parts,noise=restored
+  # Replace only the recognized lexical run in the semantic context.
+  # The renderer receives the whole restored caption for the whole OCR box.
+  expanded=' '.join(parts)
+  expanded=re.sub(r'(?i)\b(п[ие]здат[аоы]?)\s+(как)\b',lambda m:m.group(1)+', '+m.group(2),expanded)
+  expanded_context=re.sub(re.escape(original_token),lambda _:expanded,context,count=1,flags=re.I)
+  if expanded_context==context and original_token.casefold() not in context.casefold():expanded_context=expanded
+  combined=_phrase_group(expanded_context,expanded,proposer=proposer,diagnostic=diagnostic,allow_fallback=allow_fallback)
+  report('merged_words_recovered',tokens=len(parts),ocr_noise_removed=bool(noise))
+  if combined:
+   suffix=re.search(r'[!?.,…:;]{1,3}$',target.strip())
+   if suffix and not re.search(r'[!?.,…:;]$',combined):combined+=suffix.group()
+   report('group_accepted',tokens=len(parts))
+   return {'replacement':combined,'basis':'contextual_group'}
+  return stopped('group_member_unresolved',tokens=len(parts))
+ token=_clean_context_part(re.match(r'.+',original_token))
+ clean_context=re.sub(r'[А-Яа-яЁёA-Za-z0-9]+',_clean_context_part,context)
+ if not profanity_spans(token):return stopped('target_not_profane')
+ # Do not match the same sequence inside another word. Recognized context
+ # may contain OCR artefacts around the target, but they are not its letters.
+ positions=list(re.finditer(r'(?<![А-Яа-яЁёA-Za-z0-9])'+re.escape(token)+r'(?![А-Яа-яЁёA-Za-z0-9])',clean_context,re.I))
+ if not positions and not re.search(r'[А-Яа-яЁёA-Za-z0-9]',clean_context):
+  clean_context=token
+  positions=[re.match(re.escape(token),clean_context)]
+ if not positions:return stopped('target_missing_in_context')
+ model_token=_correct_ocr_adjective_tail(_correct_noisy_surprise(token))
+ if re.fullmatch(r'(?:на|по|от|за)?хуи',token,re.I):model_token=token[:-1]+'й'
+ punctuation=re.search(r'[!?.,…:;]{1,3}$',target.strip())
+ def finish(choice,basis):
+  report('accepted',basis=basis)
+  return {'replacement':_case_like(choice,original_token)+(punctuation.group() if punctuation else ''),'basis':basis}
+ try:
+  from censor_rewrite import propose_word,run_local_model,_morph,_agreement_mismatch,_adjacent_finite_verbs
+  morph=_morph()
+  # The common spelling variants share the same morphology and meaning.
+  # Use a dictionary-recognized lexical form for the model when available.
+  canonical=re.sub(r'^п[ие]зд[оа]бол', 'пиздобол',model_token,re.I)
+  if canonical!=model_token and morph.word_is_known(canonical):model_token=canonical
+  if len(positions)!=1:
+   # When the same word appears more than once, geometry cannot identify its
+   # grammatical role here. Allow identical contextual alternatives only.
+   if allow_fallback:
+    alternatives=[]
+    for match in positions:
+     source=clean_context[:match.start()]+model_token+clean_context[match.end():]
+     alternatives.append(_approved_fallback(source,model_token,match.start(),morph))
+    if alternatives and alternatives[0] and len(set(alternatives))==1:
+     return finish(alternatives[0],'contextual_fallback')
+   return stopped('ambiguous_target_occurrence',occurrences=len(positions))
+  found=positions[0];prefix=clean_context[:found.start()]
+  suffix=clean_context[found.end():]
+  source=prefix+model_token+suffix
+  # OCR sometimes treats decorative fragments on either side of a single
+  # exclamation as one-letter prepositions and short interjections. Such
+  # scraps do not specify an actor, action or grammatical relation.
+  # For clearly exclamatory forms, interpret the target as a standalone
+  # reaction when the entire surrounding context is of this kind.
+  left_fragments=re.findall(r'[а-яё]+',prefix,re.I)
+  right_fragments=re.findall(r'[а-яё]+',suffix,re.I)
+  if (re.fullmatch(r'(?:п[ие]зд(?:а|ец)|бля(?:ть|дь)?|ебать)',model_token,re.I) and
+      left_fragments and right_fragments and
+      all(part.casefold() in {'у','о','э','а','и'} for part in left_fragments) and
+      all(part.casefold() in {'ох','ах','ух','эх','ой'} for part in right_fragments)):
+   report('fragmentary_context',before_count=len(left_fragments),after_count=len(right_fragments))
+   prefix='';suffix='';source=model_token;fallback_start=0
+  else:fallback_start=found.start()
+  if proposer is None:
+   approved=trusted_replacement(source,model_token)
+   if approved:return finish(approved['replacement'],approved['basis'])
+  attack=_attack_intent(source,model_token,fallback_start,morph)
+  praise=_praise_form(model_token,prefix,morph)
+  noun=_noun_intent(model_token,prefix,suffix,morph)
+  options=[]
+  for attempt in range(2):
+   if attempt==0:
+    try:proposal=(proposer or propose_word)(source,model_token)
+    except Exception as exc:
+     report('model_exception',attempt=attempt+1,error_type=type(exc).__name__)
+     break
+   elif proposer is not None:
+    break
+   else:
+    def retry_runner(prompt,timeout):
+     return run_local_model(prompt+' Учитывай падеж и число соседних слов. Если надпись короткая, используй общеупотребительную эмоциональную замену. Ответ должен состоять только из вариантов замены; не повторяй исходное слово и не переписывай всю фразу.',timeout)
+    try:proposal=propose_word(source,model_token,runner=retry_runner)
+    except Exception as exc:
+     report('model_exception',attempt=attempt+1,error_type=type(exc).__name__)
+     break
+   if not isinstance(proposal,dict):
+    report('model_invalid_response',attempt=attempt+1)
+    continue
+   rejections=[]
+   for item in proposal.get('candidates',[]):
+    replacement=_compact_intensified_impersonal(prefix,str(item.get('replacement','')).strip())
+    if item.get('reasons'):
+     reasons=[_safe_reason(r) for r in item['reasons']]
+     repaired=_repair_noun_candidate(replacement,noun,prefix,suffix,morph) if set(reasons)=={'agreement_mismatch'} else None
+     if not repaired:
+      rejections.extend(reasons)
+      continue
+     replacement=repaired
+     report('noun_agreement_repaired',attempt=attempt+1)
+    if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+){0,2}',replacement) or profanity_spans(replacement):
+     rejections.append('format_or_profanity')
+     continue
+    if noun and (not _noun_matching(replacement,noun,morph) or _agreement_mismatch(prefix,replacement)):
+     repaired=_repair_noun_candidate(replacement,noun,prefix,suffix,morph)
+     if not repaired:
+      rejections.append('noun_semantic_class_or_form')
+      continue
+     replacement=repaired
+     report('noun_agreement_repaired',attempt=attempt+1)
+    first=re.match(r'[А-Яа-яЁё]+',replacement).group()
+    if _agreement_mismatch(prefix,first) or _adjacent_finite_verbs(prefix,replacement):
+     rejections.append('agreement_or_adjacency')
+     continue
+    if praise and not _praise_matching(replacement,praise,morph):
+     rejections.append('praise_semantic_class_or_form')
+     continue
+    if attack and not _attack_matching(replacement,attack,morph):
+     rejections.append('attack_semantic_class_or_form')
+     continue
+    if _SURPRISE_STEM.fullmatch(model_token):
+     normalized=replacement.casefold().replace('ё','е')
+     colloquial=bool(re.fullmatch(r'офиг(?:ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|евал[аио]?|евали)',normalized))
+     if not colloquial and normalized not in {'в шоке','в изумлении'} and not any(x.normal_form in _SURPRISE_LEMMAS for x in morph.parse(first)):
+      rejections.append('surprise_semantic_class')
+      continue
+     if colloquial:
+      src_end=re.search(r'(ел[аои]?|ели)$',model_token,re.I);dst_end=re.search(r'(ел[аои]?|ели)$',normalized,re.I)
+      if src_end and dst_end and src_end.group().casefold()!=dst_end.group().casefold():
+       rejections.append('surprise_inflection')
+       continue
+    if re.search(r'пиздюл',token,re.I):
+     if not re.fullmatch(r'люл(?:ей|и|ям|ями|ях)',first,re.I) and not any(x.normal_form in _INJURY_LEMMAS for x in morph.parse(first)):
+      rejections.append('injury_semantic_class')
+      continue
+    if not noun and _INSULT_STEMS.search(token):
+     src=[x for x in morph.parse(token) if x.tag.POS=='NOUN']
+     forms=[x for x in morph.parse(replacement) if x.tag.POS=='NOUN' and x.normal_form in _INSULT_LEMMAS] if ' ' not in replacement else []
+     if not any((not a.tag.number or not b.tag.number or a.tag.number==b.tag.number) and
+                (not a.tag.case or not b.tag.case or a.tag.case==b.tag.case) for a in src for b in forms):
+      rejections.append('insult_semantic_class')
+      continue
+    options.append(replacement)
+   reasons=sorted(set(rejections+[_safe_reason(r) for r in proposal.get('reasons',[])]))
+   report('model_attempt',attempt=attempt+1,proposed_count=len(proposal.get('candidates',[])),
+          accepted_count=len(options),rejection_codes=reasons,model_elapsed_s=proposal.get('seconds') if isinstance(proposal.get('seconds'),(int,float)) else None)
+   if options or 'model_unavailable' in reasons:break
+   # For an identified strike the regular, validated alternative is more
+   # reliable than repeating a neutral model prompt after a semantic miss.
+   if allow_fallback and (attack or praise or noun) and not options:
+    fallback=_approved_fallback(source,model_token,fallback_start,morph)
+    if fallback:return finish(fallback,'contextual_fallback')
+  if not options:
+   if allow_fallback:
+    choice=_approved_fallback(source,model_token,fallback_start,morph)
+    if choice:return finish(choice,'contextual_fallback')
+    report('contextual_fallback_unavailable')
+   return stopped('no_model_candidate')
+  choice=options[0]
+  previous=re.search(r'([А-Яа-яЁё]+)\s+$',prefix)
+  motion={'идти','пойти','уйти','уходить','шагать','отправляться'}
+  if previous and any(x.normal_form in motion for x in morph.parse(previous.group(1))):
+   preferred=[v for v in options if v.casefold() in {'прочь','домой','лесом','вон','отсюда'}]
+   if preferred:choice=preferred[0]
+   elif allow_fallback and re.fullmatch(r'нах[уе][ий]',model_token,re.I):
+    fallback=_approved_fallback(source,model_token,fallback_start,morph)
+    if fallback:return finish(fallback,'contextual_fallback')
+  elif re.match(r'^\s+как\b',suffix,re.I):
+   preferred=[v for v in options if v.casefold() in {'капец','жесть','ужас','кошмар'}]
+   if preferred:choice=preferred[0]
+  if re.fullmatch(r'пох[уе][ий]',model_token,re.I) and previous and previous.group(1).casefold() in {'мне','тебе','ему','ей','нам','вам','им'}:
+   compact=[v for v in options if v.casefold() in {'пофиг','плевать'}]
+   if compact:choice=min(compact,key=len)
+  if allow_fallback and re.fullmatch(r'нах[уе][ий]',model_token,re.I) and previous and previous.group(1).casefold() in {'кто','что','где','куда','какой','какая','какие','какое','чего','почему','когда','как','зачем'}:
+   preferred=[v for v in options if v.casefold() in {'вообще','правда','в самом деле'}]
+   if preferred:choice=preferred[0]
+   else:
+    fallback=_approved_fallback(source,model_token,fallback_start,morph)
+    if fallback:return finish(fallback,'contextual_fallback')
+  if allow_fallback and re.fullmatch(r'п[ие]зд(?:а|ец)',model_token,re.I) and not re.search(r'[а-яёa-z0-9]',prefix+suffix,re.I):
+   preferred=[v for v in options if v.casefold() in {'капец','жесть','ужас','кошмар','конец','беда','катастрофа'}]
+   if preferred:choice=preferred[0]
+   else:
+    fallback=_approved_fallback(source,model_token,fallback_start,morph)
+    if fallback:return finish(fallback,'contextual_fallback')
+  return finish(choice,'local_model_contextual')
+ except Exception as exc:
+  return stopped('semantic_exception',error_type=type(exc).__name__)

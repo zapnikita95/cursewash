@@ -1,0 +1,93 @@
+import unittest
+from russian_profanity import find_profanity, is_profanity, profanity_spans
+
+
+class RussianProfanityTests(unittest.TestCase):
+    def test_common_roots_and_inflections(self):
+        words = ['хуй', 'хуёвый', 'нахуй', 'охуеть', 'хуя', 'пизда',
+                 'пиздец', 'распиздяй', 'блядь', 'блять', 'бля',
+                 'ебать', 'ёбаный', 'заебали', 'выебнулся', 'ебись',
+                 'мудак', 'мудила', 'гандон', 'шлюха', 'сука',
+                 'сукин', 'сучка', 'говно', 'говнюк', 'нахер', 'ёб', 'хули',
+                 'пидор', 'залупа']
+        for word in words:
+            with self.subTest(word=word):
+                self.assertTrue(is_profanity(word))
+
+    def test_punctuation_case_mixed_scripts_and_transliteration(self):
+        for word in ['«ПИЗДЕЦ!»', 'xуй', 'хyй', 'п1зда', 'пиздa',
+                     'blyat', 'pizdec', 'khuy', 'yobannyi']:
+            with self.subTest(word=word):
+                self.assertTrue(is_profanity(word))
+
+    def test_innocent_words(self):
+        words = ['хлебать', 'хлеб', 'небо', 'колебания', 'теребить',
+                 'потребитель', 'жеребенок', 'ребята', 'серебро',
+                 'Херсон', 'херувим', 'мандат', 'мандарин', 'сукно',
+                 'сучок', 'хулиган', 'слова', 'привет', 'beautiful', 'страхует', 'страхую', 'гребля', 'жребий', 'истребил']
+        for word in words:
+            with self.subTest(word=word):
+                self.assertFalse(is_profanity(word))
+
+    def test_yobka_stem_and_innocent_words(self):
+        for word in ('ёбка','ёбки','заёбка','выёбка','подъёбка','разъёб','подъёб','заёб'):
+            self.assertTrue(is_profanity(word),word)
+            self.assertTrue(profanity_spans(word),word)
+        for word in ('гребка','жеребка','хлебками','скребками','теребка'):
+            self.assertFalse(is_profanity(word),word)
+
+    def test_ebnut_inflections_and_neutral_homographs(self):
+        for word in ('ёбнешься','ёбнется','ёбнемся','ёбнет','ёбнули','съебнётся'):
+            self.assertTrue(is_profanity(word),word)
+            self.assertTrue(profanity_spans(word),word)
+        for word in ('хлебнешь','гребнешь','скребнешь','жеребёнок'):
+            self.assertFalse(is_profanity(word),word)
+
+    def test_alternating_verb_stems(self):
+        for word in ('отпизжу','спизжу','пизженный','заебошить','уебошу','ёбошит'):
+            self.assertTrue(is_profanity(word),word)
+            self.assertTrue(profanity_spans(word),word)
+        for word in ('хлебошейка','хлебопечка','гребешок','переезжу'):
+            self.assertFalse(is_profanity(word),word)
+
+    def test_prefixed_noun_variants_do_not_include_neutral_place_names(self):
+        for word in ('уебок','УЁБОК','выёбок','подъёбок'):
+            self.assertTrue(is_profanity(word),word)
+        for word in ('Чебоксары','чебоксарский','гребок','хлебок'):
+            self.assertFalse(is_profanity(word),word)
+
+    def test_find_surface_forms(self):
+        self.assertEqual(find_profanity('Привет, бля! Ну пиздец.'), ['бля', 'пиздец'])
+        self.assertFalse(is_profanity(''))
+
+    def test_multiple_merged_and_accented_spans(self):
+        for text, expected in [('ДАБЛЯТЬИДИТЕНАХУЙ',['БЛЯТЬ','НАХУЙ']),('блядь нахуй',['блядь','нахуй']),('бля́дь',['бля́дь']),('ﬂблядь',['блядь'])]:
+            with self.subTest(text=text):
+                self.assertEqual([text[a:b] for a,b in profanity_spans(text)], expected)
+
+    def test_vulgar_compounds_and_neutral_similar_words(self):
+        for word in ('ебланище', 'хуекрылый', 'пиздохлюп', 'блять',
+                     'долбоёб', 'долбоебина', 'мудоеб', 'херогрыз', 'хероплет',
+                     'хреногрыз', 'херня', 'херовый', 'гондон', 'педераст',
+                     'пиздоблядство', 'залупоглазие', 'хуепутало', 'мудозвон'):
+            self.assertTrue(is_profanity(word), word)
+        for word in ('спермобак', 'спермобака', 'СПЕРМОБАКОМ', 'спермоглот',
+                     'спермоед', 'спермослив', 'спермоприёмник'):
+            self.assertTrue(is_profanity(word), word)
+            self.assertEqual([word[a:b].lower() for a,b in profanity_spans(word)], ['спермо'])
+        for word, prefix in [('жополиз','жопо'),('жопорукий','жопо'),
+                             ('сраколиз','срако'),('дрочегон','дроче')]:
+            self.assertTrue(is_profanity(word), word)
+            self.assertEqual([word[a:b] for a,b in profanity_spans(word)], [prefix])
+        for word in ('небопизд','хулиганпизда','употреблятьпизда'):
+            self.assertTrue(is_profanity(word),word)
+            self.assertEqual([word[a:b] for a,b in profanity_spans(word)], ['пизд' if word=='небопизд' else 'пизда'])
+        for word in ('сперма', 'сперматозоид', 'спермограмма', 'спермобактерия', 'трахаца',
+                     'мандала', 'мандолина', 'Мандельштам', 'мандарин', 'мандат',
+                     'хлебопечка', 'херувим', 'Херсон', 'хулиган', 'страхующий', 'мудрость',
+                     'употребление', 'употреблять', 'погребальный', 'гребень'):
+            self.assertFalse(is_profanity(word), word)
+
+
+if __name__ == '__main__':
+    unittest.main()

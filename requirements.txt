@@ -1,0 +1,10 @@
+Pillow>=10
+numpy>=1.26
+opencv-python>=4.8
+easyocr>=1.7
+pymorphy3>=2.0
+pymorphy3-dicts-ru
+requests>=2.31
+pyTelegramBotAPI>=4.15
+pywin32>=306; sys_platform == "win32"
+av>=12

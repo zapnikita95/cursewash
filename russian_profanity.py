@@ -1,0 +1,156 @@
+"""Heuristic profanity matching for Russian transcripts and OCR.
+
+Recognition errors, novel spellings and context cannot be reliably resolved here.
+This module is deliberately dependency-free and shared by both processing paths.
+"""
+import re
+import unicodedata
+
+# Visual lookalikes, applied only to tokens containing Cyrillic to avoid
+# turning ordinary English words into Cyrillic by accident.
+_LOOKALIKES = str.maketrans({
+    'a': 'а', 'b': 'в', 'c': 'с', 'e': 'е', 'h': 'н', 'i': 'и',
+    'k': 'к', 'm': 'м', 'o': 'о', 'p': 'р', 't': 'т', 'x': 'х',
+    'y': 'у', '0': 'о', '1': 'и', '3': 'з',
+})
+_TOKEN = re.compile(r"[\w\u0300-\u036f]+", re.UNICODE)
+_CYRILLIC = re.compile(r'[а-яё]')
+# A specifically requested vulgar compound.  Do not treat neutral medical
+# vocabulary with the same beginning as profanity.
+_VULGAR_SEMENO_COMPOUND = re.compile(
+    r'^спермо(?:бак|глот|ед|жор|слив|приемник|жуй|лиз)'
+    r'(?:а|у|ом|е|и|ы|ов|ам|ами|ах|ка|ки|ище)?$'
+)
+_VULGAR_COMPOUNDS = (
+    (_VULGAR_SEMENO_COMPOUND, 6),
+    (re.compile(r'^жопо(?:лиз|рук|голов|грыз|сос)\w*$'), 4),
+    (re.compile(r'^срако(?:лиз|рук|голов)\w*$'), 5),
+    (re.compile(r'^дроче(?:гон|дроч)\w*$'), 5),
+)
+_SHORT_YOB = re.compile(r'^(?:раз|под|на|за|вы|пере|про|от|об|с|у|до|при)ъ?еб$')
+_UNAMBIGUOUS = re.compile(r'пизд|пезд|пизж|пезж|хуй|бляд|блят|залуп|пидор|пидар|гандон|гондон|долбоеб|мудоеб')
+# Common non-profane words which contain short ambiguous stems.
+_SAFE = re.compile(r'^(?:хлеб\w*|неб\w*|колеб\w*|тереб\w*|(?:у|по)?потреб\w*|жереб\w*|'
+                   r'ребен\w*|ребят\w*|сереб\w*|ебонит\w*|скреб\w*|греб\w*|погреб\w*|жреб\w*|истреб\w*|страху\w*|'
+                   r'херсон\w*|херувим\w*|мандат\w*|мандари\w*|мандал\w*|мандолин\w*|мандель\w*|'
+                   r'сучок|сучков\w*|сукно\w*|суку?лент\w*|хулиган\w*)$')
+# Match roots within longer compounds, but do not match an arbitrary «еб» or
+# «хер» substring, which would censor many neutral Russian words.
+_RU = re.compile(
+    r'(?:хуй|ху[еяиюй]|пизд|пезд|пизж|пезж|бляд|блят|(?:у|вы|за|под|от|с)ъ?ебок|'
+    r'еб(?:ат|ал|ан|ар|аш|ав|ош|ет|ем|ит|ил|ись|ист|ище|уч|ут|н(?:ешь|ет|ем|ете|ут|усь|итесь|ул|у)|к|л|у|и|ы|ен)|'
+    r'долбоеб|мудоеб|херо(?:грыз|плет|сос)|хрено(?:грыз|плет)|'
+    r'херн[яеюи]|херов|херотень|мудак|мудил|мудозвон|гандон|гондон|манд[аыоуе]|шлюх|пидор|пидар|пидр|педик|педераст|пидераст|залуп|'
+    r'сука|суки|суку|сукой|сукам|сукин|сучар|сучк|'
+    r'говн|говен|говни|говнюк)'
+)
+# Common transliterations are handled independently; these are deliberately
+# narrow to limit false positives in ordinary English text.
+_LATIN = re.compile(r'(?:pizd|pizde|blyad|blyat|khuy|khui|huy|hui|'
+                    r'ebat|ebash|yebat|yobann|yeban|mudak|gandon)')
+
+
+def normalize_token(token: str) -> str:
+    """Normalize case, Unicode and common mixed-script substitutions."""
+    token = ''.join(c for c in unicodedata.normalize('NFKD', token).casefold() if not unicodedata.combining(c))
+    if _CYRILLIC.search(token):
+        token = token.translate(_LOOKALIKES)
+    return token
+
+
+def _unambiguous_hits(token: str):
+    # «употреблять» contains the letters «блять» across a neutral root.
+    # Ignore only that occurrence, not a second obscene root appended later.
+    benign = token.find('потребля')
+    for hit in _UNAMBIGUOUS.finditer(token):
+        if hit.group() == 'блят' and benign >= 0 and hit.start() == benign + 5:
+            continue
+        yield hit
+
+
+def _safe_token(token: str) -> bool:
+    return bool(_SAFE.fullmatch(token)) and next(_unambiguous_hits(token),None) is None
+
+
+def is_profanity(text: str) -> bool:
+    """Return whether any word in text matches known profanity heuristics."""
+    for match in _TOKEN.finditer(text):
+        token = normalize_token(match.group())
+        if _safe_token(token):
+            continue
+        if _SHORT_YOB.fullmatch(token):
+            return True
+        if any(pattern.fullmatch(token) for pattern,_ in _VULGAR_COMPOUNDS):
+            return True
+        if token in {'бля', 'еб', 'епт', 'хули', 'хер', 'хера', 'херу', 'хером', 'нахер',
+                     'похер', 'нихера', 'хрен', 'нахрен', 'похрен'}:
+            return True
+        if _CYRILLIC.search(token):
+            if _RU.search(token):
+                return True
+        elif _LATIN.search(token):
+            return True
+    return False
+
+
+def find_profanity(text: str) -> list[str]:
+    """Return matched surface forms in order (without altering the source)."""
+    return [match.group() for match in _TOKEN.finditer(text)
+            if is_profanity(match.group())]
+
+
+
+def profanity_spans(text: str):
+    """Best-effort profanity spans, with offsets in the original OCR text."""
+    spans=[]
+    for match in _TOKEN.finditer(text):
+        token=match.group()
+        normalized=normalize_token(token)
+        if not is_profanity(token): continue
+        # Track normalization expansion and combining marks back to source offsets.
+        mapped=[]
+        for index,ch in enumerate(token):
+            piece=unicodedata.normalize('NFKD',ch).casefold()
+            mapped.extend([index for c in piece if not unicodedata.combining(c)])
+        if len(mapped)!=len(normalized):
+            spans.append((match.start(),match.end()));continue
+        compound_prefix=next((length for pattern,length in _VULGAR_COMPOUNDS if pattern.fullmatch(normalized)),None)
+        if compound_prefix:
+            # Blur the coarse component and preserve the rest of the compound.
+            spans.append((match.start()+mapped[0],match.start()+mapped[compound_prefix-1]+1))
+            continue
+        hits=list(_RU.finditer(normalized)) if _CYRILLIC.search(normalized) else list(_LATIN.finditer(normalized))
+        # A known neutral prefix can be followed by a real profane root. Do
+        # not mask false matches inside that prefix when the latter is found.
+        hard=next(_unambiguous_hits(normalized),None)
+        if hard and hard.start()>0 and _safe_token(normalized[:hard.start()]):
+            hits=[hit for hit in hits if hit.start()>=hard.start()]
+        if not hits:
+            spans.append((match.start(),match.end()));continue
+        starts=[]
+        for hit in hits:
+            start=hit.start()
+            if hit.group().startswith(('ху','еб')):
+                for prefix in ('пере','раз','рас','под','при','вы','за','на','по','ни','от','об','до','у','о','с'):
+                    if start >= len(prefix) and normalized[start-len(prefix):start] == prefix:
+                        start-=len(prefix);break
+            starts.append(start)
+        for i,hit in enumerate(hits):
+            start=starts[i]
+            end=starts[i+1] if i+1<len(hits) else len(normalized)
+            if i+1<len(hits) and hit.group().startswith(('бляд','блят')):
+                tail=normalized[hit.end():end]
+                suffix=re.match(r'(?:ь|и|ей|ями|ям|ина|ство|ский)',tail)
+                end=hit.end()+(len(suffix.group()) if suffix else 0)
+            if end>start:
+                src_start=mapped[start]
+                src_end=mapped[end-1]+1
+                while src_end<len(token) and unicodedata.combining(token[src_end]):src_end+=1
+                spans.append((match.start()+src_start,match.start()+src_end))
+    return spans
+
+
+def profanity_span(text: str):
+    """Return the first profanity span, or None."""
+    spans=profanity_spans(text)
+    return spans[0] if spans else None

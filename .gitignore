@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.dpapi
+.bot-*
+.production-diagnostics/
+*.sqlite*
+*.log
+*.jsonl
+*.pid
+*.tmp
+approved_rewrite_feedback.json
+models/
+ocr-tools/
+vendor/
+packs/
+pack-*/
+sticker-packs/
+rewrite-*/
+test-output/
+
+# Local processing jobs and runtime state
+bot-*/
+.bot*
+.openrouter*
+*.sqlite3*
