@@ -1196,8 +1196,167 @@ def _color_line_recheck(line, source):
     return result
 
 
+def _colored_seam_recheck(line, source):
+    """Recover a missed target in a fused, ambiguous colored line.
+
+    A long geometric gap locates the additional word. Both OCR engines must
+    independently read the same complete profanity in that isolated span.
+    No glyphs outside the confirmed target are changed.
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    words = line['words']
+    if (len(words) != 1 or words[0]['profane'] or line['confidence'] >= .78
+            or not line['geometry_complete'] or _known_word(line['text'])
+            or not re.search(r'[a-zA-Z0-9]', line['text'])):
+        return line
+    glyphs = _graphemes(line['text'])
+    chars = line['chars']
+    if (len(glyphs) != len(chars) or not 5 <= len(chars) <= 24
+            or any(not c['box'] or c.get('approximate') for c in chars)):
+        return line
+    box = line['box']
+    if min(box[2]-box[0],box[3]-box[1]) < 12:
+        return line
+    hsv = np.asarray(source.crop(box).convert('HSV'))
+    if np.mean((hsv[:,:,1] >= 100) & (hsv[:,:,2] >= 45)) < .10:
+        return line
+    gaps = sorted(
+        ((_gap_at(chars, chars[i]['start']), i) for i in range(1,len(chars)-2)),
+        reverse=True,
+    )
+    for gap, position in gaps[:2]:
+        if gap < .18 or position > 8:
+            continue
+        prefix=line['text'][:chars[position]['start']]
+        suffix=line['text'][chars[position]['start']:]
+        if _known_word(suffix) or not 3 <= len(suffix) <= 12 or not prefix.isalpha():
+            continue
+        left=round((chars[position-1]['box'][2]+chars[position]['box'][0])/2)
+        right=box[2]
+        top=min(c['box'][1] for c in chars[position:])
+        bottom=max(c['box'][3] for c in chars[position:])
+        # Detector boxes on a cartoon can overlap the artwork above the
+        # lettering. A small inward crop and a grayscale stroke strengthening
+        # isolate the handwritten word without moving its source coordinates.
+        height=bottom-top
+        if height < 12 or right-left < 12:
+            continue
+        for inset in (.11,.07):
+            crop=source.crop((left,round(top+height*inset),right,bottom))
+            gray=np.asarray(crop.convert('L'))
+            strengthened=Image.fromarray(cv2.erode(gray,np.ones((3,3),np.uint8))).convert('RGB')
+            reads=[]
+            for lang in ('cyrillic','eslav'):
+                try:
+                    value, confidence=recognize_crop(strengthened,language=lang)
+                except LineOCRError:
+                    continue
+                canonical=_canonical_word(value)
+                original=suffix.casefold().translate(_OCR_VISUAL)
+                if (confidence < .55 or not is_profanity(canonical)
+                        or len(canonical) != len(chars)-position
+                        or not canonical.isalpha()
+                        or SequenceMatcher(None,original,canonical).ratio() < .80):
+                    continue
+                reads.append((canonical,confidence))
+            if len(reads)!=2 or reads[0][0]!=reads[1][0] or max(r[1] for r in reads)<.65:
+                continue
+            target=reads[0][0]
+            if sum(c.isupper() for c in suffix) >= len(suffix)*.6:
+                target=target.upper()
+            # Keep the original leading glyphs and insert the evidenced
+            # separator. Only the newly confirmed target is transliterated.
+            value=prefix+' '+target
+            new_chars=[dict(char,text=ch,start=start,end=end) for (start,end,ch),char in zip(_graphemes(value),chars)]
+            confidence=min(r[1] for r in reads)
+            for char in new_chars[position:]:
+                char['confidence']=max(char['confidence'],confidence)
+            new_words=_words(value,new_chars,box)
+            if (len(new_words)!=2 or new_words[0]['profane'] or not new_words[1]['profane']
+                    or not all(word['geometry_complete'] for word in new_words)):
+                continue
+            result=dict(line,text=value,chars=new_chars,words=new_words,uncertain=True,
+                        contextual_correction='colored_seam_ocr_consensus')
+            result['alternatives']=[*line.get('alternatives',[]),
+                {'text':line['text'],'confidence':line['confidence'],'engine':line['engine']}]
+            return result
+    return line
+
+
+def _colored_terminal_recheck(line, source):
+    """Resolve a disputed terminal glyph in a colorful profane word.
+
+    Both detections already identify the word as profane. Only a
+    same-length alternative differing in the last letter is eligible, and
+    it must be confirmed by both recognizers in two nearby stroke masks.
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    if (len(line['words'])!=1 or not line['words'][0]['profane']
+            or line['confidence']>=.72 or not line['geometry_complete']
+            or not re.search(r'[a-zA-Z0-9]',line['text'])
+            or not line.get('alternatives')):
+        return line
+    old=line['words'][0]['normalized']
+    if len(old)<4 or len(old)!=len(line['chars']) or _known_word(old):
+        return line
+    candidates={_canonical_word(row['text']) for row in line['alternatives']}
+    candidates={c for c in candidates if len(c)==len(old) and c[:-1]==old[:-1]
+                and c[-1]!=old[-1] and c.isalpha() and is_profanity(c)}
+    if len(candidates)!=1 or line['chars'][-1].get('confidence',1)>=.80:
+        return line
+    target=candidates.pop()
+    crop=source.crop(line['box'])
+    if min(crop.size)<12:
+        return line
+    hsv=np.asarray(crop.convert('HSV'),dtype=np.int16)
+    hue,saturation,intensity=hsv.transpose(2,0,1)
+    colored=(saturation>=95)&(intensity>=45)
+    if np.mean(colored)<.10:
+        return line
+    hist=np.bincount(hue[colored],weights=saturation[colored],minlength=256)
+    peak=int(np.argmax(hist))
+    distance=np.minimum(abs(hue-peak),256-abs(hue-peak))
+    same=colored&(distance<=18)
+    if np.mean(same)<.10 or np.count_nonzero(same)<.75*np.count_nonzero(colored):
+        return line
+    mask=255*(~same).astype(np.uint8)
+    floor=1.
+    for iterations in (1,2):
+        strengthened=Image.fromarray(cv2.erode(mask,np.ones((3,3),np.uint8),iterations=iterations)).convert('RGB')
+        scores=[]
+        for language in ('cyrillic','eslav'):
+            try:
+                value,confidence=recognize_crop(strengthened,language=language)
+            except LineOCRError:
+                return line
+            if _canonical_word(value)!=target or confidence<.45:
+                return line
+            scores.append(confidence)
+        if max(scores)<.55:
+            return line
+        floor=min(floor,*scores)
+    value=target.upper() if line['text'].isupper() else target
+    chars=[dict(char,text=ch,start=start,end=end) for (start,end,ch),char in zip(_graphemes(value),line['chars'])]
+    chars[-1]['confidence']=max(chars[-1]['confidence'],floor)
+    new_words=_words(value,chars,line['box'])
+    if len(new_words)!=1 or not new_words[0]['profane'] or new_words[0]['box']!=line['words'][0]['box']:
+        return line
+    result=dict(line,text=value,chars=chars,words=new_words,uncertain=True,
+                contextual_correction='colored_terminal_ocr_consensus')
+    result['alternatives']=[*line['alternatives'],
+                            {'text':line['text'],'confidence':line['confidence'],'engine':line['engine']}]
+    return result
+
+
 def _color_recheck_lines(lines, source):
-    return [_color_line_recheck(line, source) for line in lines]
+    return [_colored_terminal_recheck(_colored_seam_recheck(_color_line_recheck(line, source), source),source)
+            for line in lines]
 
 
 def recognize_lines(image) -> list[dict]:

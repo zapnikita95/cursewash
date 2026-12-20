@@ -35,6 +35,32 @@ def caption():
 
 
 class LineStyleTests(unittest.TestCase):
+    def test_handwritten_side_art_is_excluded_without_dropping_terminal_glyph(self):
+        from types import SimpleNamespace
+        from line_style import _side_art_bounds
+
+        mask=np.zeros((100,260),np.uint8)
+        boxes=[]
+        for i,char in enumerate('ABCDE'):
+            x=8+i*36
+            boxes.append(({'text':char},(x,10,x+27,90)))
+            mask[24:77,x:x+30]=255
+        mask[35:57,222:230]=255
+        plane=SimpleNamespace(alpha_labels=np.ones_like(mask),height=100,width=260,char_boxes=boxes)
+        cleaned,bounds=_side_art_bounds(plane,mask)
+        self.assertEqual(bounds,(0,218))
+        self.assertTrue(np.all(cleaned[:,:190]==mask[:,:190]))
+        self.assertFalse(cleaned[:,222:].any())
+
+    def test_ink_profile_distinguishes_thick_smooth_and_thin_strokes(self):
+        from line_style import _ink_profile
+
+        thin=np.zeros((110,100),np.uint8)
+        thick=thin.copy()
+        thin[5:105,44:49]=255
+        thick[5:105,37:57]=255
+        self.assertGreater(_ink_profile(thick)['radius'],_ink_profile(thin)['radius'])
+
     def test_repeated_glyph_band_excludes_caption_colored_artwork(self):
         from types import SimpleNamespace
         from line_style import _repeated_glyph_band

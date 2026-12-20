@@ -134,14 +134,48 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
     return False,reads
 
 
-def _preserve_uncertain_words(line, plan):
-    """Do not redraw unedited words whose spelling is still uncertain."""
-    return [word for word in line['words'] if not word.get('profane',False)
-            and not any(word['start']<edit['end'] and word['end']>edit['start']
-                        for edit in plan['edits'])
-            and not word.get('contextual_correction')
-            and word.get('confidence',1)<.93 and not _known_word(str(word['text']))
-            and len(_key(word['text']))>=3]
+def _preserve_uncertain_words(line, plan, *, plane=None, style=None):
+    """Keep ambiguous unaffected glyphs in their original pixels.
+
+    On ordinary captions, a single complete row retains the normal layout.
+    A localized consensus read or isolated, weak trailing glyph on a
+    transparent illustration provides evidence only for the target region.
+    """
+    neutral = [word for word in line['words'] if not word.get('profane',False)
+               and not any(word['start']<edit['end'] and word['end']>edit['start']
+                           for edit in plan['edits'])]
+    if line.get('contextual_correction')=='colored_seam_ocr_consensus':
+        return neutral
+    preserved = [word for word in neutral
+                 if not word.get('contextual_correction')
+                 and word.get('confidence',1)<.93 and not _known_word(str(word['text']))
+                 and len(_key(word['text']))>=3]
+    if not neutral or not line.get('uncertain') or plane is None:
+        return preserved
+    last = line['words'][-1]
+    if (last not in neutral or last in preserved or len(last['text'])!=1
+            or not last['text'].isalpha() or last.get('confidence',1)>=.80
+            or not last.get('geometry_complete') or not last.get('box')):
+        return preserved
+    if len(line['words'])<2:
+        return preserved
+    preceding=line['words'][-2]
+    if not preceding.get('profane') or not preceding.get('geometry_complete') or not preceding.get('box'):
+        return preserved
+    if not any(edit['start']<=preceding['start'] and edit['end']>=preceding['end']
+               for edit in plan['edits']):
+        return preserved
+    a,b=preceding['box'],last['box']
+    if b[0]-a[2]<max(2,.16*(b[2]-b[0])):
+        return preserved
+    rgba=getattr(plane,'original',None)
+    if (rgba is None or rgba.ndim!=3 or rgba.shape[2]!=4
+            or np.mean(rgba[:,:,3]<24)<.10):
+        return preserved
+    # A speech-tail, decorative mark, or genuinely intended one-letter
+    # interjection can be confused by OCR. Preserve the observed glyph
+    # instead of redrawing the guess or expanding over adjacent artwork.
+    return [*preserved,last]
 
 
 def _verify_preserved_spans(plane, current, proposed, rendered, reads):
@@ -229,7 +263,7 @@ def _render_preserving_words(plane, current, styles, plan, emit):
 def _render_line(plane, current, style, plan, emit):
     """Render a complete row, preferring source height and verified text."""
     styles = [style] + style.get('_alternatives', [])
-    if _preserve_uncertain_words(plane.line,plan):
+    if _preserve_uncertain_words(plane.line,plan,plane=plane,style=style):
         return _render_preserving_words(plane,current,styles,plan,emit)
     had_render = False
 
@@ -330,6 +364,9 @@ def _save(image,destination):
 
 def _related_style(line, style, references):
     """Choose the closest compatible caption row for font evidence."""
+    texture_kind=style.get('texture_kind','standard')
+    references=[(other,prior) for other,prior in references
+                if prior.get('texture_kind','standard')==texture_kind]
     l,t,r,b = line['box']
     height = max(1,b-t)
     compatible = []
@@ -405,13 +442,15 @@ def assess_line_difficulty(line, neighbours, plane, style, plan):
         background='textured'
     else:
         background='simple'
-    font='complex' if style['score']<.85 or abs(style.get('shear',0))>.12 else 'normal'
+    texture_kind=style.get('texture_kind')
+    font='complex' if (style['score']<.85 or abs(style.get('shear',0))>.12
+                       or texture_kind not in (None,'standard')) else 'normal'
     stroke=int(style.get('stroke',0))
     relative_stroke=stroke/max(1.,plane.height)
     outline='complex' if relative_stroke>.055 or (stroke and font=='complex') else 'normal'
     generation='spatial_reference_candidate' if shape=='spatial_candidate' and (font=='complex' or background=='textured') else 'local_glyphs'
     route='local_line'
-    if _preserve_uncertain_words(line,plan):
+    if _preserve_uncertain_words(line,plan,plane=plane,style=style):
         route='local_target_only'
     elif generation=='spatial_reference_candidate':
         route='local_line_spatial_review'
@@ -421,6 +460,7 @@ def assess_line_difficulty(line, neighbours, plane, style, plan):
             'outline':outline,'geometry':shape,'generation':generation,'render_route':route,
             'evidence':{'ocr_confidence':round(confidence,3),'ocr_correction':correction,
                         'style_score':round(float(style['score']),3),'ink_shear':round(float(style.get('shear',0)),3),
+                        'texture_kind':texture_kind,
                         'stroke_px':stroke,'stroke_relative_height':round(relative_stroke,3),
                         'transparent_fraction':round(transparent,3),'background_variation':None if variation is None else round(variation,2),
                         'inclination':round(inclination,3),'parallel_slanted_rows':related}}
@@ -574,7 +614,9 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                         current=proposed
                         previous_styles.append((line,accepted_style))
                         if style_cache is not None and accepted_style['score']>=.85:
-                            style_cache[style_key]={key:accepted_style[key] for key in ('font','score','fill','stroke')}
+                            style_cache[style_key]={key:accepted_style[key] for key in
+                                                   ('font','score','fill','stroke','texture_kind')
+                                                   if key in accepted_style}
                             if len(style_cache)>24:style_cache.pop(next(iter(style_cache)))
                         for edit,evidence in rendered:
                             for word in edit['targets']:

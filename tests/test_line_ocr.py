@@ -33,6 +33,49 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_colored_terminal_requires_consensus_across_masks(self):
+        source=Image.new('RGB',(500,300),'red')
+        line=sample('YEБKM',confidence=.58)
+        line['chars'][-1]['confidence']=.46
+        line['alternatives']=[{'text':'YEБKИ','confidence':.53,'engine':'cyrillic'}]
+        with patch.object(ocr,'recognize_crop',side_effect=[('УЕБКИ',.51),('YEБKИ',.59),
+                                                         ('УЕБКИ',.48),('YEБKИ',.60)]):
+            recovered=ocr._colored_terminal_recheck(line,source)
+        self.assertEqual(recovered['text'],'УЕБКИ')
+        self.assertEqual(recovered['words'][0]['normalized'],'уебки')
+        self.assertEqual(recovered['words'][0]['box'],line['words'][0]['box'])
+        self.assertEqual([c['box'] for c in recovered['chars']],[c['box'] for c in line['chars']])
+        with patch.object(ocr,'recognize_crop',side_effect=[('УЕБКИ',.51),('YEБKИ',.59),
+                                                         ('УЕБКИ',.48),('YEБKM',.60)]):
+            self.assertIs(ocr._colored_terminal_recheck(line,source),line)
+        with patch.object(ocr,'recognize_crop') as reader:
+            self.assertIs(ocr._colored_terminal_recheck(line,Image.new('RGB',(500,300),'gray')),line)
+            reader.assert_not_called()
+
+    def test_colored_seam_recognizes_confirmed_target_and_preserves_prefix(self):
+        source=Image.new('RGB',(500,300),'purple')
+        line=sample('TИYEbOK',units('TИ YEbOK'),confidence=.51)
+        self.assertFalse(any(w['profane'] for w in line['words']))
+        with patch.object(ocr,'recognize_crop',side_effect=[('YE6OK',.74),('YE6OK',.66)]):
+            recovered=ocr._colored_seam_recheck(line,source)
+        self.assertEqual(recovered['text'],'TИ УЕБОК')
+        self.assertEqual([w['normalized'] for w in recovered['words']],['ти','уебок'])
+        self.assertEqual([c['box'] for c in recovered['chars']],[c['box'] for c in line['chars']])
+        self.assertEqual(recovered['contextual_correction'],'colored_seam_ocr_consensus')
+        self.assertFalse(recovered['words'][0]['profane'])
+        self.assertTrue(recovered['words'][1]['profane'])
+
+    def test_colored_seam_requires_geometric_and_independent_evidence(self):
+        source=Image.new('RGB',(500,300),'purple')
+        line=sample('TИYEbOK',units('TИ YEbOK'),confidence=.51)
+        with patch.object(ocr,'recognize_crop',side_effect=[('YE6OK',.74),('YEBOK',.78)]*2):
+            self.assertIs(ocr._colored_seam_recheck(line,source),line)
+        no_gap=sample('TИYEbOK',confidence=.51)
+        with patch.object(ocr,'recognize_crop') as reader:
+            self.assertIs(ocr._colored_seam_recheck(no_gap,source),no_gap)
+            self.assertIs(ocr._colored_seam_recheck(line,Image.new('RGB',(500,300),'gray')),line)
+            reader.assert_not_called()
+
     def test_color_mask_consensus_protects_neutral_words_and_geometry(self):
         from PIL import ImageDraw
         from line_semantic import plan_edits

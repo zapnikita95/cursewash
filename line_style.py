@@ -1028,12 +1028,168 @@ def _repeated_glyph_band(plane, mask):
     cleaned[excluded&~artwork]=mask[excluded&~artwork]
     return cleaned
 
+# Extra display faces are consulted only when source ink shows a relevant
+# texture or a weak match to the ordinary catalogue.
+_BRUSH_FONTS=('MisterBrush.ttf','CorrectionBrush.ttf')
+_DISTRESSED_FONTS=('RubikDistressed-Regular.ttf','RubikDirt-Regular.ttf','RubikWetPaint-Regular.ttf')
+_EXTRA_HANDWRITING=('Pangolin-Regular.ttf','AmaticSC-Bold.ttf','AmaticSC-Regular.ttf')
+_EXTRA_FONTS=frozenset(_BRUSH_FONTS+_DISTRESSED_FONTS+_EXTRA_HANDWRITING)
+
+
+def _ink_profile(mask):
+    data=tight(mask)
+    if data is None or min(data[0].shape)<3:
+        return None
+    crop=data[0]
+    width=max(3,round(crop.shape[1]*96/crop.shape[0]))
+    binary=np.pad((cv2.resize(crop,(width,96),interpolation=cv2.INTER_AREA)>110).astype(np.uint8),7)
+    area=np.count_nonzero(binary)
+    if not area:
+        return None
+    distances=cv2.distanceTransform(binary,cv2.DIST_L2,5)
+    roughness=[]
+    for size in (3,5):
+        kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(size,size))
+        opened=cv2.morphologyEx(binary,cv2.MORPH_OPEN,kernel)
+        closed=cv2.morphologyEx(binary,cv2.MORPH_CLOSE,kernel)
+        roughness.append(float((np.count_nonzero(opened!=binary)+np.count_nonzero(closed!=binary))/area))
+    return {'radius':float(np.quantile(distances[distances>0],.70)),
+            'fine':roughness[0],'coarse':roughness[1]}
+
+
+def _specialized_style(plane,choices,cached,catalog):
+    """Use measured edge texture and stroke width, not just filled silhouettes."""
+    score,font,name,_,mask=choices[0]
+    if plane.alpha_labels is None or len(plane.line['text'])<3 or score>=.86:
+        return choices,'standard',None
+    observed,crop,adjustment=cached[name]
+    if crop.shape[0]<42 or _glyph_coverage(plane,mask)<.75:
+        return choices,'standard',None
+    ink=_ink_profile(crop)
+    if ink is None:
+        return choices,'standard',None
+    alpha=plane.original[:,:,3]
+    if float(np.mean(alpha<24))<.08:
+        return choices,'standard',ink
+    kind='standard'
+    if ink['fine']>=.019 and ink['coarse']>=.060 and ink['radius']>=3.3:
+        kind='distressed' if ink['fine']>=.070 else 'brush'
+        pool=_DISTRESSED_FONTS if kind=='distressed' else _BRUSH_FONTS
+    elif score<.80 and ink['radius']<=3.35:
+        kind='thin_stroke'
+        pool=tuple(dict.fromkeys(_EXTRA_HANDWRITING+tuple(
+            face_name for face_name in catalog
+            if any(k in face_name.casefold() for k in ('neucha','caveat','badscript','balsamiq','comic','segoesc','segoepr')))))
+    else:
+        return choices,kind,ink
+    ranked=[]
+    for candidate in pool:
+        if candidate not in catalog:
+            continue
+        shape,stretch=_rank(plane,mask,observed,candidate,crop)
+        raw=shape+adjustment
+        if raw<max(.48,score-.16):
+            continue
+        template=_line_template(candidate,plane.line['text'])
+        if template is None:
+            continue
+        candidate_ink=_ink_profile(cv2.resize(template,(crop.shape[1],crop.shape[0]),interpolation=cv2.INTER_AREA))
+        if candidate_ink is None:
+            continue
+        # Discrepancies in thickness are visible even when the letter shape
+        # score alone favours a geometric face. The source scale is fixed.
+        penalty=.055*abs(candidate_ink['radius']-ink['radius'])
+        penalty+=.35*abs(candidate_ink['coarse']-ink['coarse'])
+        ranked.append((raw-penalty,(raw,candidate,name,stretch,mask)))
+    if not ranked:
+        return choices,'standard',ink
+    ranked.sort(key=lambda item:item[0],reverse=True)
+    selected=ranked[0][1]
+    if kind=='thin_stroke':
+        old_template=_line_template(font,plane.line['text'])
+        if old_template is not None:
+            old_ink=_ink_profile(cv2.resize(old_template,(crop.shape[1],crop.shape[0]),interpolation=cv2.INTER_AREA))
+            if old_ink is not None:
+                old_score=score-.055*abs(old_ink['radius']-ink['radius'])-.35*abs(old_ink['coarse']-ink['coarse'])
+                if ranked[0][0]<old_score+.015:
+                    return choices,'standard',ink
+    ordered=[row for _,row in ranked]
+    used={(row[1],row[2]) for row in ordered}
+    return ordered+[row for row in choices if (row[1],row[2]) not in used],kind,ink
+
+
+def _brush_texture(layer,source_ink,text):
+    """Add bounded irregularity to the new brush edge; no old glyph pixels copied."""
+    if source_ink is None:
+        return layer
+    ink=_ink_profile(layer)
+    if ink is None or ink['fine']>=source_ink['fine']*.85:
+        return layer
+    data=tight(layer)
+    if data is None or data[0].shape[0]<45:
+        return layer
+    height=data[0].shape[0]
+    binary=(layer>110).astype(np.uint8)
+    inside=cv2.distanceTransform(np.pad(binary,3),cv2.DIST_L2,5)[3:-3,3:-3]
+    outside=cv2.distanceTransform(np.pad(1-binary,3,constant_values=1),cv2.DIST_L2,5)[3:-3,3:-3]
+    signed=inside-outside
+    seed=sum((i+1)*ord(c) for i,c in enumerate(text))%2**32
+    rng=np.random.default_rng(seed)
+    scale=max(1.,height/96.)
+    rough=np.clip(source_ink['fine']-ink['fine'],0,.10)
+    amplitude=min(3.2,scale*(1.+rough*32))
+    noise=rng.normal(0,1,size=layer.shape).astype(np.float32)
+    sigma=max(.35,.52*scale)
+    noise=cv2.GaussianBlur(noise,(0,0),sigma)
+    sd=float(noise.std())
+    if sd<1e-6:
+        return layer
+    edge=np.abs(signed)<amplitude*2
+    changed=layer.copy()
+    perturbed=np.clip((signed+noise/sd*amplitude+.5)*255,0,255).astype(np.uint8)
+    changed[edge]=perturbed[edge]
+    new=(changed>110)
+    old=binary>0
+    overlap=np.count_nonzero(new&old)/max(1,np.count_nonzero(new|old))
+    if overlap<.90 or np.count_nonzero(new)<.92*np.count_nonzero(old):
+        return layer
+    return changed
+
+def _side_art_bounds(plane, mask):
+    """Keep isolated artwork outside the confirmed handwritten glyph lane."""
+    boxes=[box for char,box in plane.char_boxes if char['text'].strip()]
+    if plane.alpha_labels is None or len(boxes)<4:
+        return mask,None
+    left=min(box[0] for box in boxes)
+    right=max(box[2] for box in boxes)
+    gap=max(4,round(plane.height*.09))
+    safety=max(3,round(plane.height*.035))
+    _,_,stats,_=cv2.connectedComponentsWithStats(mask,8)
+    l,r=0,plane.width
+    for x,y,w,h,area in stats[1:]:
+        if area<max(8,plane.height*.15) or h<gap*.65:
+            continue
+        if x+w<left-gap:
+            l=max(l,int(x+w+safety))
+        elif x>right+gap:
+            r=min(r,int(x-safety))
+    if l==0 and r==plane.width:
+        return mask,None
+    limited=mask.copy()
+    limited[:,:l]=0
+    limited[:,r:]=0
+    if np.count_nonzero(limited)<.90*np.count_nonzero(mask):
+        return mask,None
+    return limited,(l,r)
+
+
 def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
-    catalog=fonts()
+    complete_catalog=fonts()
+    catalog={name:value for name,value in complete_catalog.items() if name not in _EXTRA_FONTS}
     if reuse is not None:
         name=reuse.get('font')
-        if name not in catalog:return None
-        catalog={name:catalog[name]}
+        if name not in complete_catalog:return None
+        catalog={name:complete_catalog[name]}
     if not catalog:
         return None
     choices=[]
@@ -1105,8 +1261,15 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
     if not choices:
         return None
     choices.sort(key=lambda c:c[0], reverse=True)
+    texture_kind='standard'
+    source_ink=None
+    if reuse is None:
+        choices,texture_kind,source_ink=_specialized_style(plane,choices,cached,complete_catalog)
+    else:
+        texture_kind=reuse.get('texture_kind','standard')
+        source_ink=_ink_profile(choices[0][-1]) if texture_kind!='standard' else None
     score,font,_,stretch,mask=choices[0]
-    if reference_fill is not None:
+    if reference_fill is not None and texture_kind=='standard':
         # A nearby or visually comparable row supplies a second measurement
         # of the ink. Prefer a supported same-color glyph mask if the weak
         # isolated row chose a photographic background cluster.
@@ -1118,7 +1281,7 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
                 compatible.append(choice)
         if compatible:
             score,font,_,stretch,mask=compatible[0]
-    if preferred:
+    if preferred and texture_kind=='standard':
         alternative=next((choice for choice in choices if choice[1]==preferred),None)
         reliable=sum(char['text'].isalpha() and char.get('confidence',0)>=.65
                      for char in plane.line.get('chars',[]))
@@ -1137,6 +1300,9 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
         rank,typeface,_,deformation,ink_mask=choice
         observed_mask=ink_mask
         ink_mask=_repeated_glyph_band(plane,ink_mask)
+        side_bounds=None
+        if texture_kind=='thin_stroke':
+            ink_mask,side_bounds=_side_art_bounds(plane,ink_mask)
         artwork_mask_refined=ink_mask is not observed_mask
         pixels=plane.original[:,:,:3]
         fill=tuple(map(int,np.median(pixels[ink_mask>0],axis=0)))
@@ -1165,7 +1331,8 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
         for value,key,_,_,_ in choices:unique.setdefault(key,round(value,3))
         return {'font':typeface,'score':float(rank),'stretch':float(deformation),'mask':ink_mask,
                 'fill':fill,'stroke':stroke,'outline':outline,
-                'artwork_mask_refined':artwork_mask_refined,
+                'artwork_mask_refined':artwork_mask_refined,'side_bounds':side_bounds,
+                'texture_kind':texture_kind,'ink_profile':source_ink,
                 'shear':shear,'boldness':weight_delta*.48,'uppercase':uppercase,
                 'weight_delta_em':weight_delta,'weight_references':weight_references,
                 'layout':_calibrate_layout(plane,ink_mask,typeface),
@@ -1220,6 +1387,8 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
 
 def expand_line_for_text(plane, style, text):
     """Add horizontal room only to the render plane, never the source mask."""
+    if style.get('side_bounds'):
+        return plane,style
     measured=tight(_letter_band(style['mask']))
     original=tight(glyph_mask(style['font'],plane.line['text']))
     replacement=tight(glyph_mask(style['font'],text))
@@ -1389,6 +1558,10 @@ def render_span(plane, current, style, start, end, replacement):
     if r<plane.width:
         candidates=range(max(l+3,r-distance),min(plane.width-1,r+distance+1))
         r=min(candidates,key=lambda x:(column[x]+abs(x-r)*.45,abs(x-r)),default=r)
+    if style.get('side_bounds'):
+        left,right=style['side_bounds']
+        l,r=max(l,left),min(r,right)
+        if r-l<3:return None
     source=plane.original[t:b,l:r]
     core=style['mask'][t:b,l:r].copy()
     # On a word that crosses a coloured background (or sticker artwork),
@@ -1579,6 +1752,10 @@ def render_span(plane, current, style, start, end, replacement):
         premultiplied=cv2.inpaint(premultiplied,removal,3,cv2.INPAINT_TELEA)
         alpha=cv2.inpaint(alpha,removal,3,cv2.INPAINT_TELEA)
         alpha[isolated>0]=0
+        # Tiny opaque fringes created by independent inpainting of alpha
+        # and premultiplied RGB distort colors on otherwise crisp stickers.
+        if np.mean((patch[:,:,3]>8)&(patch[:,:,3]<247))<.03:
+            alpha[(removal>0)&(alpha<9)]=0
         # Reconstruct opacity inside the glyph removal mask as well as color.
         # A text stroke touching illustration ink can belong to a large
         # alpha component; retaining that stroke's original opacity paints
@@ -1688,6 +1865,8 @@ def render_span(plane, current, style, start, end, replacement):
     layer[y:y+target_h,x:x+target_w]=template
     if abs(weight_delta)>=1/6:
         layer=_adjust_weight(layer,weight_delta)
+    if style.get('texture_kind')=='brush' and style['font'] in _BRUSH_FONTS:
+        layer=_brush_texture(layer,style.get('ink_profile'),replacement)
     outline=np.zeros_like(layer)
     if stroke and style['outline']:
         kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*stroke+1,2*stroke+1))
@@ -1710,6 +1889,7 @@ def render_span(plane, current, style, start, end, replacement):
     evidence.update(box=changed,method='line_style_glyph_fit',width_ratio=round(target_w/max(1,natural),3),
                     whole_row=whole_row,fit_scale=round(fit_scale,3),rendered_stroke=stroke,
                     weight_delta_px=round(weight_delta,3),weight_references=style.get('weight_references',0))
+    evidence['texture_kind']=style.get('texture_kind','standard')
     evidence['plane_span']=[int(l),int(t),int(r),int(b)]
     actual_ink=tight(layer)
     new_coords=actual_ink[1] if actual_ink is not None else (x,y,x+target_w,y+target_h)

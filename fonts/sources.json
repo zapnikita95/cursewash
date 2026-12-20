@@ -124,5 +124,63 @@
     "license": "OFL-1.1",
     "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/rubik/Rubik-Italic%5Bwght%5D.ttf",
     "sha256": "08c6c4018a5ada8b517407b46897e46cf6ebb106853fbd3e89addb51d3b59c62"
+  },
+  {
+    "family": "misterbrush",
+    "file": "MisterBrush.ttf",
+    "license": "OFL-1.1",
+    "source": "https://ggbot.itch.io/mister-brush-font",
+    "sha256": "3650adbc132ae1af15e08d75ea9f33873cc8dc4c121c99b09f72bc0e18f36da0",
+    "download_source": "https://justfreefonts.com/download-font.php?font_id=34306"
+  },
+  {
+    "family": "correctionbrush",
+    "file": "CorrectionBrush.ttf",
+    "license": "OFL-1.1",
+    "source": "https://ggbot.itch.io/correction-brush-font",
+    "sha256": "2fdef23a6dec93a0367d347ec98156463e6efeef1061dd4bb24fcad6205b8329",
+    "download_source": "https://justfreefonts.com/download-font.php?font_id=33372"
+  },
+  {
+    "family": "rubikdistressed",
+    "file": "RubikDistressed-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/rubikdistressed/RubikDistressed-Regular.ttf",
+    "sha256": "64a9962c862451507b5d8dbc1c4bf023ddbcad701bc73d277eae46723718327a"
+  },
+  {
+    "family": "rubikdirt",
+    "file": "RubikDirt-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/rubikdirt/RubikDirt-Regular.ttf",
+    "sha256": "9de3d928e434a47ec85d759012c8a0ebfeab0860076eea4e3989a47c5e213123"
+  },
+  {
+    "family": "rubikwetpaint",
+    "file": "RubikWetPaint-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/rubikwetpaint/RubikWetPaint-Regular.ttf",
+    "sha256": "3f35d1c77219c5219826b23c2f0c72dd0eed46425a0d4fff21b8827cdce61693"
+  },
+  {
+    "family": "pangolin",
+    "file": "Pangolin-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/pangolin/Pangolin-Regular.ttf",
+    "sha256": "cf4f0a46704c7859d4943320fce6c6d06cc7dc450ef971c3676ef36f9f482299"
+  },
+  {
+    "family": "amaticsc",
+    "file": "AmaticSC-Bold.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/amaticsc/AmaticSC-Bold.ttf",
+    "sha256": "d367beadee66efbb657d24d3d8f30f3b60633e9d5c8ded7385541cf775cabb4d"
+  },
+  {
+    "family": "amaticsc",
+    "file": "AmaticSC-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/amaticsc/AmaticSC-Regular.ttf",
+    "sha256": "513a76f96d39a5366bd27c258674aaea35ee51c42b8f3060387f74649ee8c8aa"
   }
 ]
