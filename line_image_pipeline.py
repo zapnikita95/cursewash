@@ -12,7 +12,7 @@ import time
 import numpy as np
 from PIL import Image, ImageOps
 
-from line_ocr import recognize_lines, recognize_crop, normalize_profanity, LineOCRError
+from line_ocr import recognize_lines, recognize_crop, normalize_profanity, LineOCRError, _known_word
 from line_semantic import plan_edits, apply_line_edits
 from line_style import LinePlane, infer_style, render_span, expand_line_for_text, proportional_fallback_style
 from russian_profanity import is_profanity
@@ -134,9 +134,103 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
     return False,reads
 
 
+def _preserve_uncertain_words(line, plan):
+    """Do not redraw unedited words whose spelling is still uncertain."""
+    return [word for word in line['words'] if not word.get('profane',False)
+            and not any(word['start']<edit['end'] and word['end']>edit['start']
+                        for edit in plan['edits'])
+            and not word.get('contextual_correction')
+            and word.get('confidence',1)<.93 and not _known_word(str(word['text']))
+            and len(_key(word['text']))>=3]
+
+
+def _verify_preserved_spans(plane, current, proposed, rendered, reads):
+    """Accept an exact replacement with physically unchanged other characters.
+
+    Full-line OCR can disagree about an unchanged word. It cannot require a
+    mistaken transcription to be repainted when the original pixels survive.
+    """
+    if any(read['profane'] and read['confidence']>=.65 for read in reads):
+        return False
+    before=plane.warp(np.asarray(current.convert('RGBA')))
+    after=plane.warp(np.asarray(proposed.convert('RGBA')))
+    edits=[edit for edit,_ in rendered]
+    for char,(l,t,r,b) in plane.char_boxes:
+        if not char['text'].strip() or any(char['start']<edit['end'] and char['end']>edit['start']
+                                             for edit in edits):
+            continue
+        # A two-pixel inset avoids perspective interpolation at the boundary.
+        if r-l<=4 or b-t<=4:
+            continue
+        if not np.array_equal(before[t+2:b-2,l+2:r-2],after[t+2:b-2,l+2:r-2]):
+            return False
+    for edit,evidence in rendered:
+        expected=_key(edit['replacement'])
+        if not any(read['confidence']>=.72 and not read['profane']
+                   and expected in _key(read['text']) for read in reads):
+            return False
+        l,t,r,b=evidence['plane_new_ink']
+        margin=max(2,evidence.get('rendered_stroke',0)+1)
+        sl,_,sr,_=evidence['plane_span']
+        crop=Image.fromarray(after[max(0,t-margin):min(plane.height,b+margin),
+                                  max(sl,l-margin):min(sr,r+margin)])
+        exact=[]
+        for language in ('cyrillic','eslav'):
+            try:
+                text,confidence=recognize_crop(crop,language=language)
+            except LineOCRError:
+                continue
+            if _contains_profanity(text) and confidence>=.65:
+                return False
+            if _key(text)==expected and confidence>=.65:
+                exact.append(confidence)
+        if not exact or (len(exact)<2 and max(exact)<.88):
+            # Very small isolated italic words may need their line context.
+            # Two independent full reads of a new, unique replacement can
+            # corroborate the insertion because all other glyphs are unchanged.
+            corroborated={read['engine'] for read in reads if not read['profane']
+                          and read['confidence']>=.82 and _key(read['text']).count(expected)==1}
+            if expected in _key(plane.line['text']) or len(corroborated)<2:
+                return False
+    return True
+
+
+def _render_preserving_words(plane, current, styles, plan, emit):
+    """Keep the original pixels of uncertain unaffected words."""
+    had_render=False
+    for candidate in styles:
+        edits=[dict(edit,replacement=edit['replacement'].upper())
+               if candidate.get('uppercase') is True else edit for edit in plan['edits']]
+        proposed=current
+        rendered=[]
+        for edit in edits:
+            result=render_span(plane,proposed,candidate,edit['start'],edit['end'],edit['replacement'])
+            if result is None:
+                break
+            proposed,evidence=result
+            had_render=True
+            rendered.append((edit,dict(evidence,render_scope='target_span_preserve',
+                                       rendered_text=edit['replacement'])))
+        if len(rendered)!=len(edits):
+            continue
+        expected=apply_line_edits(plane.line,edits)
+        checked=dict(plan,edits=edits,expected=expected)
+        _,reads=_verify_line(plane,proposed,checked)
+        # Even a successful full OCR must preserve the untouched glyph pixels.
+        verified=_verify_preserved_spans(plane,current,proposed,rendered,reads)
+        emit({'stage':'line_preservation','outcome':'verified' if verified else 'rejected',
+              'line_box':plane.line['box'],'font':candidate['font'],
+              'reads':[{k:v for k,v in read.items() if k!='text'} for read in reads]})
+        if verified:
+            return proposed,rendered,candidate,None
+    return current,[],styles[0],'verify_hold' if had_render else 'render_hold'
+
+
 def _render_line(plane, current, style, plan, emit):
     """Render a complete row, preferring source height and verified text."""
     styles = [style] + style.get('_alternatives', [])
+    if _preserve_uncertain_words(plane.line,plan):
+        return _render_preserving_words(plane,current,styles,plan,emit)
     had_render = False
 
     def attempt(work_plane,work_style,candidate,edits,expected):
@@ -266,6 +360,71 @@ def _related_style(line, style, references):
     return None
 
 
+def assess_line_difficulty(line, neighbours, plane, style, plan):
+    """Report separate evidence for recognition, wording, type, background and geometry."""
+    plain=[word for word in line['words'] if not word['profane']]
+    confidence=float(line.get('confidence',0))
+    correction=line.get('contextual_correction')
+    recognition='complex' if correction or line.get('uncertain') or confidence<.78 else 'normal'
+    if any(word.get('geometry_complete') is False for word in line['words']):
+        recognition='complex'
+    if any(word.get('confidence',0)<.72 or (word.get('confidence',0)<.93 and not _known_word(str(word['text']))) for word in plain):
+        recognition='complex'
+    semantics='complex' if (plan.get('unresolved') or any(
+        len(edit.get('targets',[]))>1 or ' ' in str(edit.get('replacement','')).strip()
+        for edit in plan.get('edits',[]))) else 'normal'
+    polygon=np.asarray(line.get('polygon',[]),dtype=float)
+    def slope(points):
+        if points.shape!=(4,2):
+            return 0.
+        vector=points[1]-points[0]
+        return float(vector[1])/max(1.,abs(float(vector[0])))
+    direction=slope(polygon)
+    inclination=abs(direction)
+    related=sum(abs(other_slope)>.10 and other_slope*direction>0
+                and abs(other_slope-direction)<.15
+                for other in neighbours if other is not line
+                for other_slope in (slope(np.asarray(other.get('polygon',[]),dtype=float)),))
+    shape='spatial_candidate' if inclination>.10 and related else (
+        'rotated' if inclination>.10 else 'flat')
+    if style is None:
+        return {'recognition':recognition,'semantics':semantics,'font':'unresolved',
+                'outline':'unknown','background':'unknown','geometry':shape,'generation':'unresolved','render_route':'local_retry',
+                'evidence':{'ocr_confidence':round(confidence,3),'inclination':round(inclination,3),
+                            'parallel_slanted_rows':related,'ocr_correction':correction}}
+    mask=style['mask']>0
+    rgba=plane.original
+    transparent=float(np.mean(rgba[:,:,3]<24))
+    unmasked=rgba[:,:,:3][(~mask)&(rgba[:,:,3]>180)&plane.valid]
+    variation=float(np.mean(np.std(unmasked.astype(np.float32),axis=0))) if len(unmasked)>40 else None
+    if style.get('artwork_mask_refined'):
+        background='art_overlap'
+    elif transparent>.10:
+        background='transparent'
+    elif variation is not None and variation>45:
+        background='textured'
+    else:
+        background='simple'
+    font='complex' if style['score']<.85 or abs(style.get('shear',0))>.12 else 'normal'
+    stroke=int(style.get('stroke',0))
+    relative_stroke=stroke/max(1.,plane.height)
+    outline='complex' if relative_stroke>.055 or (stroke and font=='complex') else 'normal'
+    generation='spatial_reference_candidate' if shape=='spatial_candidate' and (font=='complex' or background=='textured') else 'local_glyphs'
+    route='local_line'
+    if _preserve_uncertain_words(line,plan):
+        route='local_target_only'
+    elif generation=='spatial_reference_candidate':
+        route='local_line_spatial_review'
+    elif recognition=='complex' or font=='complex' or outline=='complex' or background in ('art_overlap','textured'):
+        route='local_line_verified'
+    return {'recognition':recognition,'semantics':semantics,'font':font,'background':background,
+            'outline':outline,'geometry':shape,'generation':generation,'render_route':route,
+            'evidence':{'ocr_confidence':round(confidence,3),'ocr_correction':correction,
+                        'style_score':round(float(style['score']),3),'ink_shear':round(float(style.get('shear',0)),3),
+                        'stroke_px':stroke,'stroke_relative_height':round(relative_stroke,3),
+                        'transparent_fraction':round(transparent,3),'background_variation':None if variation is None else round(variation,2),
+                        'inclination':round(inclination,3),'parallel_slanted_rows':related}}
+
 def process_line_image(source,destination,*,progress=None,proposal_cache=None,diagnostic=None,
                        cloud_vision=False,cloud_allowed=None,replace_words=True,style_cache=None):
     """Return a normal image report, or None to request the existing fallback.
@@ -340,7 +499,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
     report={'source':str(source),'output':str(destination),'recognized':[line['text'] for line in lines],
             'censored':[],'rewrite_candidates':[],'rewritten':[],
             'rewrite_diagnostics':diagnostics,'ocr_passes':{'line_ocr':len(lines)},
-            'cloud_review':cloud_meta,'rewrite_unresolved':0}
+            'cloud_review':cloud_meta,'rewrite_unresolved':0,'difficulty':[]}
     if not targets:
         _save(original,destination)
         return report
@@ -396,6 +555,9 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                                 style=guided
                         elif related['font']!=style['font']:
                             style=infer_style(plane,preferred=related['font']) or style
+                profile=assess_line_difficulty(line,lines,plane,style,plan)
+                report['difficulty'].append(dict(profile,box=line['box']))
+                emit({'stage':'line_difficulty','outcome':profile['render_route'],**profile})
                 if style is None:
                     diagnostics['render_hold']+=len(line_targets)
                 else:

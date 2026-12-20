@@ -99,6 +99,12 @@ _CURSIVE_VISUAL = dict(_OCR_VISUAL)
 _CURSIVE_VISUAL.update(str.maketrans({'t':'п','s':'з','g':'д'}))
 _NEGATED_IMPERATIVE = re.compile(r'не(?:[её]би(?:те|сь|тесь)?|п[ие]зди(?:те)?|[её]башь(?:те)?)$', re.I)
 _NEUTRAL_PARTICLE_PRONOUN = re.compile(r'(же|ли|бы|ведь)(я|ты|он|она|оно|мы|вы|они)$', re.I)
+_NEUTRAL_PREPOSITION_PRONOUN = re.compile(
+    r'(?:(с)(ним|ней|ними|нами|вами|тобой|кем|чем|него|не[её]|них)|'
+    r'(со)(мной|мною)|(к)(нему|ней|ним|тебе|нам|вам|кому)|(ко)(мне)|'
+    r'(от|без|для|у|до|после|кроме)(меня|тебя|него|не[её]|них|нас|вас|кого|чего)|'
+    r'(о|об|при)(н[её]м|ней|них|тебе|мне|нас|вас|ком|ч[её]м)|'
+    r'(по)(нему|ней|ним|тебе|нам|вам|кому))$', re.I)
 _MASKED_WORD = re.compile(r'(?<!\w)(?:бл[я*#@]+ть|еб[*#@]ть|х[*#@][йи]|п[*#@]зд\w*)(?!\w)', re.I)
 
 
@@ -455,6 +461,18 @@ def _split_fused(text, start, end, chars):
     if complete and neutral_pair and _gap_at(chars,start+len(neutral_pair.group(1))) >= 0:
         seam = start+len(neutral_pair.group(1))
         return [(start,seam),(seam,end)]
+    preposition_pair = _NEUTRAL_PREPOSITION_PRONOUN.fullmatch(source)
+    if complete and preposition_pair:
+        # A visible seam plus a valid grammatical preposition/pronoun
+        # construction disambiguates a fused neighboring word. Keep known
+        # one-word commands such as «сними» intact (checked above).
+        groups = [part for part in preposition_pair.groups() if part is not None]
+        seam = start + len(groups[0])
+        if _gap_at(chars,seam) >= .14 and any(
+                is_profanity(_canonical_word(match.group()))
+                for match in _WORD.finditer(text)
+                if match.end() <= start or match.start() >= end):
+            return [(start,seam),(seam,end)]
     whole_profane=is_profanity(_canonical_word(source))
     if not whole_profane:
         # A standalone interjection may be recognized only as an exact word
@@ -1080,6 +1098,108 @@ def _run(image, lang, width, height, *, scale=1.0):
     return _read_result(result, width, height, size[0]/width, size[1]/height, lang)
 
 
+def _color_line_recheck(line, source):
+    """Resolve uncertain neighboring letters from a chromatically isolated line.
+
+    The localized second read must preserve the visible glyph count, target
+    words and existing geometry. Require agreement of both OCR recognizers
+    and independent saturation thresholds before modifying the transcript.
+    """
+    import numpy as np
+    from PIL import Image
+
+    # Whole-row replacement can amplify an OCR error in an innocent word.
+    # Restrict the extra work to ambiguous multiword profane captions.
+    words = line['words']
+    if (len(words) < 2 or not line['geometry_complete']
+            or not any(w['profane'] for w in words)
+            or not any(not w['profane'] and (w['confidence'] < .84 or not _known_word(w['text']))
+                       for w in words)
+            or line['confidence'] >= .92):
+        return line
+    glyphs = _graphemes(line['text'])
+    if len(glyphs) != len(line['chars']) or any(c['box'] is None for c in line['chars']):
+        return line
+    crop = source.crop(line['box'])
+    if min(crop.size) < 12:
+        return line
+    hue, saturation, intensity = np.asarray(crop.convert('HSV'), dtype=np.int16).transpose(2, 0, 1)
+    colored = (saturation >= 75) & (intensity >= 45)
+    if np.count_nonzero(colored) < .10 * colored.size:
+        return line
+    hist = np.bincount(hue[colored], weights=saturation[colored], minlength=256)
+    peak = int(np.argmax(hist))
+    distance = np.minimum(abs(hue-peak), 256-abs(hue-peak))
+    if hist[np.minimum(abs(np.arange(256)-peak), 256-abs(np.arange(256)-peak)) <= 18].sum() < .66 * hist.sum():
+        return line
+    # Comparable readings from two close contrast levels and the two installed
+    # models reduce false relabeling on a saturated illustration or shadow.
+    readings = []
+    for threshold in (110, 120):
+        mask = (distance <= 18) & (saturation >= threshold) & (intensity >= 45)
+        if not .09 <= np.mean(mask) <= .55:
+            continue
+        image = Image.fromarray((~mask).astype(np.uint8)*255).convert('RGB')
+        for lang in ('cyrillic','eslav'):
+            try:
+                text, confidence = recognize_crop(image, language=lang)
+            except LineOCRError:
+                continue
+            if confidence < max(.88, line['confidence']+.045):
+                continue
+            compact = ''.join(c for _, _, c in _graphemes(text))
+            if len(_graphemes(text)) != len(glyphs):
+                continue
+            original = ''.join(c for _, _, c in glyphs)
+            if SequenceMatcher(None, _key(original), _key(compact)).ratio() < .87:
+                continue
+            reads = _graphemes(text)
+            if any(_key(old[2]) != _key(new[2]) and (not old[2].isalpha() or not new[2].isalpha()
+                    or char['confidence'] >= .90) for old, new, char in zip(glyphs, reads, line['chars'])):
+                continue
+            if text.strip() != text or not re.fullmatch(r'[А-Яа-яЁё0-9!?.,…:;() -]+', text):
+                continue
+            chars = [dict(char, text=ch, start=start, end=end) for (start,end,ch),char in zip(reads,line['chars'])]
+            new_words = _words(text,chars,line['box'])
+            # Every source profanity must stay at the same physical glyphs.
+            old_targets = [(w['normalized'], tuple(w['box'])) for w in words if w['profane']]
+            new_targets = [(w['normalized'], tuple(w['box'])) for w in new_words if w['profane'] and w['box']]
+            if old_targets != new_targets:
+                continue
+            if not all(w['geometry_complete'] for w in new_words):
+                continue
+            readings.append((text, confidence, lang, threshold, chars, new_words))
+    if not readings:
+        return line
+    groups = {}
+    for read in readings:
+        key = _key(''.join(c for _,_,c in _graphemes(read[0])))
+        groups.setdefault(key, []).append(read)
+    winners = [group for group in groups.values()
+               if len({r[2] for r in group}) >= 2 and len({r[3] for r in group}) >= 2]
+    if len(winners) != 1:
+        return line
+    # Prefer word boundaries attested in both recognizers; if they disagree
+    # on spacing, choose the more complete read only when both attest it.
+    group = winners[0]
+    exact = [r for r in group if len({c[2] for c in group if c[0]==r[0]})>=2]
+    if not exact:
+        return line
+    best = max(exact,key=lambda r:(len(r[5]),r[1]))
+    text, confidence, _, _, chars, new_words = best
+    if text == line['text']:
+        return line
+    result = dict(line,text=text,chars=chars,words=new_words,confidence=confidence,
+                  uncertain=False,contextual_correction='color_mask_ocr_consensus')
+    result['alternatives'] = [*line.get('alternatives',[]),
+        {'text':line['text'],'confidence':line['confidence'],'engine':line['engine']}]
+    return result
+
+
+def _color_recheck_lines(lines, source):
+    return [_color_line_recheck(line, source) for line in lines]
+
+
 def recognize_lines(image) -> list[dict]:
     """Read text and character boxes from a Pillow image, without network I/O.
 
@@ -1100,7 +1220,7 @@ def recognize_lines(image) -> list[dict]:
             for line in primary:
                 line['uncertain'] = line['confidence'] < .72 or not line['geometry_complete']
             if not _needs_retry(primary):
-                return _merge_easy(_dedupe(primary),source)
+                return _color_recheck_lines(_merge_easy(_dedupe(primary),source),source)
             try:
                 # Upscale small stickers in a second detection pass when no
                 # text was found, while keeping all coordinates source-relative.
@@ -1109,7 +1229,7 @@ def recognize_lines(image) -> list[dict]:
             except LineOCRUnavailable:
                 # The primary recognizer is still usable in portable installs
                 # where only the mandatory detector and Cyrillic weights exist.
-                return _merge_easy(_dedupe(primary),source)
+                return _color_recheck_lines(_merge_easy(_dedupe(primary),source),source)
             for line in alternate:
                 line['uncertain'] = line['confidence'] < .72 or not line['geometry_complete']
             merged = _merge_recognizers(primary, alternate)
@@ -1130,7 +1250,7 @@ def recognize_lines(image) -> list[dict]:
                     merged = _merge_recognizers(merged,scaled)
                 except LineOCRUnavailable:
                     pass
-            return _merge_easy(merged,source)
+            return _color_recheck_lines(_merge_easy(merged,source),source)
         except LineOCRError:
             raise
         except Exception as exc:

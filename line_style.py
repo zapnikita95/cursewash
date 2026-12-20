@@ -961,6 +961,73 @@ def _letter_band(core):
     return cleaned
 
 
+def _repeated_glyph_band(plane, mask):
+    """Exclude caption-coloured artwork when independent glyphs share a baseline.
+
+    Transparent illustrations can include white hands, eyes, or outlines touching
+    a caption. A detector rectangle covers their pixels as well. Tight agreement
+    of several separate glyph components is stronger evidence of the text band
+    than the vertical extent of every similarly coloured pixel.
+    """
+    if plane.alpha_labels is None or sum(c.isalpha() for c in plane.line['text'])<5:
+        return mask
+    count,labels,stats,_=cv2.connectedComponentsWithStats(mask,8)
+    if count<6:
+        return mask
+    glyphs=[(i,x,y,w,h,area) for i,(x,y,w,h,area) in enumerate(stats[1:],1)
+            if h>=max(8,plane.height*.27) and area>=max(10,h*h*.10)]
+    best=[]
+    for _,_,top,_,height,_ in glyphs:
+        group=[row for row in glyphs if abs(row[2]-top)<=max(2,height*.10)
+               and abs(row[2]+row[4]-top-height)<=max(2,height*.12)]
+        if len(group)>len(best):
+            best=group
+    letters=sum(c.isalpha() for c in plane.line['text'])
+    if len(best)<max(4,math.ceil(letters*.60)):
+        return mask
+    top=round(float(np.median([row[2] for row in best])))
+    bottom=round(float(np.median([row[2]+row[4] for row in best])))
+    height=bottom-top
+    if height<8 or top<height*.22:
+        return mask
+    above=mask[:max(0,top-round(height*.24))]
+    if np.count_nonzero(above)<max(12,np.count_nonzero(mask)*.035):
+        return mask
+    # Keep detached diacritics on the relevant recognized character, as well
+    # as punctuation near the baseline. Do not copy entire artwork components
+    # extending into the area from above.
+    accent_boxes=[box for char,box in plane.char_boxes if char['text'].casefold() in ('й','ё')]
+    cleaned=mask.copy()
+    top_limit=max(0,top-round(height*.12))
+    bottom_limit=min(mask.shape[0],bottom+round(height*.16))
+    for i,(x,y,w,h,area) in enumerate(stats[1:],1):
+        component=labels==i
+        if y>=top_limit and y+h<=bottom_limit:
+            continue
+        accent=(y+h<=top+round(height*.09) and y>=top-round(height*.34)
+                and h<=height*.30 and w<=height*.72
+                and any(max(0,min(x+w,r)-max(x,l))>=w*.55 for l,_,r,_ in accent_boxes))
+        if accent:
+            continue
+        if y<top_limit and y+h<bottom-round(height*.17):
+            cleaned[component]=0
+        else:
+            outside=component.copy()
+            outside[top_limit:bottom_limit]=False
+            cleaned[outside]=0
+    if np.count_nonzero(cleaned)<np.count_nonzero(mask)*.55:
+        return mask
+    excluded=(mask>0)&(cleaned==0)
+    # Only remove a matching-colour component when it belongs to artwork
+    # beyond the detected caption zones. Isolated caption alpha components
+    # may contain ascenders, diacritics and ordinary glyph fragments.
+    artwork=(plane.alpha_labels>0)&~np.isin(plane.alpha_labels,list(plane.caption_components))
+    excluded_count=np.count_nonzero(excluded)
+    if not excluded_count or np.count_nonzero(excluded&artwork)<.80*excluded_count:
+        return mask
+    cleaned[excluded&~artwork]=mask[excluded&~artwork]
+    return cleaned
+
 def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
     catalog=fonts()
     if reuse is not None:
@@ -1068,6 +1135,9 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
         return None
     def profile(choice):
         rank,typeface,_,deformation,ink_mask=choice
+        observed_mask=ink_mask
+        ink_mask=_repeated_glyph_band(plane,ink_mask)
+        artwork_mask_refined=ink_mask is not observed_mask
         pixels=plane.original[:,:,:3]
         fill=tuple(map(int,np.median(pixels[ink_mask>0],axis=0)))
         # Small, antialiased letters on soft backgrounds contain mixed
@@ -1095,6 +1165,7 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
         for value,key,_,_,_ in choices:unique.setdefault(key,round(value,3))
         return {'font':typeface,'score':float(rank),'stretch':float(deformation),'mask':ink_mask,
                 'fill':fill,'stroke':stroke,'outline':outline,
+                'artwork_mask_refined':artwork_mask_refined,
                 'shear':shear,'boldness':weight_delta*.48,'uppercase':uppercase,
                 'weight_delta_em':weight_delta,'weight_references':weight_references,
                 'layout':_calibrate_layout(plane,ink_mask,typeface),

@@ -35,6 +35,57 @@ def caption():
 
 
 class LineStyleTests(unittest.TestCase):
+    def test_repeated_glyph_band_excludes_caption_colored_artwork(self):
+        from types import SimpleNamespace
+        from line_style import _repeated_glyph_band
+
+        mask=np.zeros((120,320),np.uint8)
+        text='ХУЙСНИМ'
+        boxes=[]
+        for i,char in enumerate(text):
+            x=8+i*42
+            mask[45:105,x:x+22]=255
+            boxes.append(({'text':char},(x,35,x+22,105)))
+        mask[0:22,160:250]=255
+        # The diacritic belongs to the third letter and is detached from art.
+        mask[26:39,92:114]=255
+        plane=SimpleNamespace(alpha_labels=np.ones_like(mask),caption_components=set(),height=120,
+                              line={'text':text},char_boxes=boxes)
+        cleaned=_repeated_glyph_band(plane,mask)
+        self.assertFalse(cleaned[:25].any())
+        self.assertTrue(np.all(cleaned[45:105][mask[45:105]>0]==255))
+        plane.caption_components={1}
+        self.assertIs(_repeated_glyph_band(plane,mask),mask)
+
+    def test_unknown_untouched_word_selects_pixel_preservation(self):
+        from line_image_pipeline import _preserve_uncertain_words
+
+        word={'text':'спририз','start':11,'end':18,'confidence':.80,'profane':False}
+        line={'words':[{'text':'Нихуя','start':0,'end':5,'profane':True},word]}
+        plan={'edits':[{'start':0,'end':5,'replacement':'Ничего'}]}
+        with patch('line_image_pipeline._known_word',return_value=False):
+            self.assertEqual(_preserve_uncertain_words(line,plan),[word])
+            self.assertEqual(_preserve_uncertain_words(line,{'edits':[{'start':0,'end':18}]}),[])
+
+    def test_parallel_slanted_weak_font_is_generation_candidate(self):
+        from types import SimpleNamespace
+        from line_image_pipeline import assess_line_difficulty
+
+        line={'text':'БЛЯТЬ','words':[{'text':'БЛЯТЬ','profane':True}],'confidence':.95,
+              'polygon':[[0,30],[100,10],[100,40],[0,60]]}
+        neighbor={'polygon':[[0,10],[100,-10],[100,15],[0,35]]}
+        plane=SimpleNamespace(height=30,original=np.full((30,100,4),255,np.uint8),
+                              valid=np.ones((30,100),bool))
+        style={'score':.70,'mask':np.ones((30,100),np.uint8),'stroke':2}
+        plan={'edits':[{'start':0,'end':5,'replacement':'БЛИН','targets':[]}],'unresolved':[]}
+        profile=assess_line_difficulty(line,[line,neighbor],plane,style,plan)
+        self.assertEqual(profile['geometry'],'spatial_candidate')
+        self.assertEqual(profile['generation'],'spatial_reference_candidate')
+        self.assertEqual(profile['render_route'],'local_line_spatial_review')
+        profile=assess_line_difficulty(line,[line],plane,style,plan)
+        self.assertEqual(profile['geometry'],'rotated')
+        self.assertEqual(profile['generation'],'local_glyphs')
+
     def test_white_fill_and_thin_outline_preserved_on_transparency(self):
         source,line=caption()
         plane=LinePlane(source,line)

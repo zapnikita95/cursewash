@@ -33,6 +33,48 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_color_mask_consensus_protects_neutral_words_and_geometry(self):
+        from PIL import ImageDraw
+        from line_semantic import plan_edits
+
+        line = sample('нуче тай блять еще', confidence=.81)
+        for word in line['words']:
+            word['confidence'] = .75
+        for char in line['chars']:
+            char['confidence'] = .75
+        source = Image.new('RGB', (500,300), 'white')
+        draw = ImageDraw.Draw(source)
+        x1,y1,x2,y2 = line['box']
+        draw.rectangle((x1,y1,x1+(x2-x1)//4,y2), fill='yellow')
+        reads = [('ну че там блять еще', .94)] * 4
+        with patch.object(ocr,'recognize_crop',side_effect=reads):
+            result = ocr._color_line_recheck(line,source)
+        self.assertEqual(result['text'], 'ну че там блять еще')
+        self.assertEqual([x['box'] for x in result['chars']], [x['box'] for x in line['chars']])
+        self.assertEqual(plan_edits([result],allow_model=False)[0]['expected'], 'ну че там блин еще')
+        with patch.object(ocr,'recognize_crop',side_effect=[('ну че том блять еще',.94),
+                         ('ну че там блять еще',.94)]*2):
+            self.assertIs(ocr._color_line_recheck(line,source),line)
+        with patch.object(ocr,'recognize_crop',return_value=('ну че там блин еще',.94)):
+            self.assertIs(ocr._color_line_recheck(line,source),line)
+        clean = sample('нуче тай блин еще', confidence=.81)
+        with patch.object(ocr,'recognize_crop') as reader:
+            self.assertIs(ocr._color_line_recheck(clean,source),clean)
+            reader.assert_not_called()
+
+    def test_preposition_pronoun_boundary_preserves_real_words(self):
+        from line_semantic import plan_edits
+        for text, spaced, expected in (
+                ('ХУЙ СНИМ!', 'ХУЙ С НИМ!', 'ФИГ С НИМ!'),
+                ('блять кнему', 'блять к нему', 'блин к нему')):
+            with self.subTest(text=text):
+                line=sample(text,units(spaced))
+                self.assertEqual(len(line['words']),3)
+                plan=plan_edits([line],allow_model=False)[0]
+                self.assertEqual(plan['expected'],expected)
+        line=sample('блять сними',units('блять с ними'))
+        self.assertEqual([w['text'] for w in line['words']],['блять','сними'])
+
     def test_contextual_fused_boundaries_require_linguistic_evidence(self):
         from line_semantic import plan_edits
         for original,expected in (
