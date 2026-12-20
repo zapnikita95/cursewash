@@ -67,6 +67,13 @@ class LineStyleTests(unittest.TestCase):
         self.assertGreater(evidence['weight_references'], 0)
         self.assertEqual(output.size, source.size)
 
+    def test_outline_rounding_preserves_contrast_without_overweighting_small_rows(self):
+        from line_style import _scaled_outline_width
+        self.assertEqual(_scaled_outline_width(3,.817),3)
+        self.assertEqual(_scaled_outline_width(2,.749),2)
+        self.assertEqual(_scaled_outline_width(5,.676),3)
+        self.assertEqual(_scaled_outline_width(0,.8),0)
+
     def test_neighbouring_row_protected_even_when_detector_boxes_overlap(self):
         source,line=caption()
         l,t,r,b=line['box']

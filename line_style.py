@@ -838,6 +838,17 @@ def infer_style(plane, preferred=None):
     return selected
 
 
+def _scaled_outline_width(stroke, fit_scale):
+    """Retain a visible contour without over-weighting a much smaller row."""
+    if not stroke:
+        return 0
+    scaled = stroke * fit_scale
+    # When a caption shrinks substantially, upward rounding would add
+    # a disproportionately heavy border around its reduced glyphs.
+    rounded = round(scaled) if fit_scale < .70 else int(np.ceil(scaled-1e-6))
+    return max(1, rounded)
+
+
 def render_span(plane, current, style, start, end, replacement):
     box=plane.span(start,end)
     if box is None or not replacement.strip():
@@ -1044,7 +1055,7 @@ def render_span(plane, current, style, start, end, replacement):
     target_w=max(3,min(available,round(natural*fit_scale)))
     target_h=max(1,min(b-t,round(initial_height*fit_scale)))
     if whole_row:
-        stroke=max(1,round(stroke*fit_scale)) if stroke else 0
+        stroke=_scaled_outline_width(style['stroke'],fit_scale)
     # Center the new row in the old ink area. Keep the original baseline
     # when no reduction is needed; uniform scaling keeps the glyph aspect.
     x=max(left_limit,min(right_limit-target_w,round((lx+rx-target_w)/2)))
@@ -1060,7 +1071,7 @@ def render_span(plane, current, style, start, end, replacement):
             target_h=row_height
             fit_scale*=uniform
             effective_scale*=uniform
-            stroke=max(1,round(stroke*uniform)) if stroke else 0
+            stroke=_scaled_outline_width(style['stroke'],fit_scale)
             x=max(left_limit,min(right_limit-target_w,round((lx+rx-target_w)/2)))
         else:
             target_h=max(1,min(target_h,row_height))
