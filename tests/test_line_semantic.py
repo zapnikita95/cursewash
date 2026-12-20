@@ -41,6 +41,19 @@ class LineSemanticTests(unittest.TestCase):
         self.assertFalse(result['edits'])
         self.assertTrue(result['unresolved'])
 
+    def test_missing_ocr_whitespace_is_restored_at_edited_boundary(self):
+        from line_semantic import apply_line_edits
+        source = {'text': 'Тыебанутый?', 'words': [
+            {'text': 'Ты', 'start': 0, 'end': 2},
+            {'text': 'ебанутый', 'start': 2, 'end': 10}]}
+        edits = [{'start': 2, 'end': 10, 'replacement': 'чокнутый'}]
+        self.assertEqual(apply_line_edits(source, edits), 'Ты чокнутый?')
+
+    def test_full_idiom_keeps_original_punctuation(self):
+        original = 'Ёбаный стыд...'
+        result = plan_edits([line(original)], allow_model=False)[0]
+        self.assertEqual(result['expected'], 'Какой стыд...')
+
     def test_clean_line_is_unchanged(self):
         result = plan_edits([line('Хлеб и чёрный чай')], allow_model=False)[0]
         self.assertEqual(result['expected'], 'Хлеб и чёрный чай')

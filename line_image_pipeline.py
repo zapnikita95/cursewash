@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from line_ocr import recognize_lines, recognize_crop, normalize_profanity, LineOCRError
-from line_semantic import plan_edits
+from line_semantic import plan_edits, apply_line_edits
 from line_style import LinePlane, infer_style, render_span
 from russian_profanity import is_profanity
 from image_censor import blur_detected, tesseract_ocr
@@ -55,7 +55,7 @@ def _additional_line(item, image, engine):
     return line,word
 
 
-def _verify_line(plane, proposed, plan):
+def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
     crop=Image.fromarray(plane.warp(np.asarray(proposed.convert('RGBA'))))
     expected=_key(plan['expected'])
     replacement_keys=[_key(edit['replacement']) for edit in plan['edits']]
@@ -88,119 +88,67 @@ def _verify_line(plane, proposed, plan):
         if accepted(text,confidence):return True,reads
     except (RuntimeError,OSError,SubprocessError):
         pass
+    # A full reconstructed caption can be tiny or heavily outlined. Read its
+    # actual fill mask as an independent full-row check; never approve just
+    # the replacement substring. A confidently read source obscenity still
+    # vetoes the proposed image.
+    if style is not None and evidence is not None and not any(
+            read['profane'] and read['confidence'] >= .65 for read in reads):
+        pixels = np.asarray(crop)
+        l, t, r, b = evidence['plane_new_ink']
+        margin = max(3, style['stroke'] + 2)
+        data = pixels[max(0,t-margin):min(plane.height,b+margin),
+                      max(0,l-margin):min(plane.width,r+margin)]
+        if data.size:
+            distance = np.linalg.norm(data[:,:,:3].astype(np.float32)
+                                      - np.asarray(style['fill']), axis=2)
+            mask = ((distance < 55) & (data[:,:,3] > 100)).astype(np.uint8)*255
+            if np.count_nonzero(mask) > 10:
+                candidates = [Image.fromarray(data), Image.fromarray(mask).convert('RGB')]
+                for image in candidates:
+                    if image.height < 64:
+                        image = image.resize((max(2, round(image.width*64/image.height)), 64),
+                                             Image.Resampling.LANCZOS)
+                    for language in ('cyrillic','eslav'):
+                        try:
+                            text, confidence = recognize_crop(image, language=language)
+                        except LineOCRError:
+                            continue
+                        if accepted(text, confidence):
+                            return True, reads
     return False,reads
 
 
-def _verify_spans(plane,proposed,plan,rendered,style,reads):
-    """Recheck tiny or decorative words directly, protecting source ink."""
-    for read in reads:
-        normalized=_key(normalize_profanity(read['text']))
-        if any(_key(normalize_profanity(word['text'])) in normalized
-               for edit in plan['edits'] for word in edit['targets']):
-            return False
-    result=plane.warp(np.asarray(proposed.convert('RGBA')))
-    source=plane.original
-    changed=np.max(np.abs(result.astype(np.int16)-source.astype(np.int16)),axis=2)>28
-    for word in plane.line['words']:
-        if any(word['start']<edit['end'] and word['end']>edit['start'] for edit in plan['edits']):
-            continue
-        boxes=[box for char,box in plane.char_boxes if word['start']<=char['start'] and char['end']<=word['end']]
-        for l,t,r,b in boxes:
-            ink=style['mask'][t:b,l:r]>0
-            if ink.any() and float(np.mean(changed[t:b,l:r][ink]))>.04:return False
-    for edit,evidence in rendered:
-        target=_key(edit['replacement'])
-        l,t,r,b=evidence['plane_span']
-        x1,y1,x2,y2=evidence['plane_new_ink']
-        allowed=np.zeros((plane.height,plane.width),bool)
-        margin=style['stroke']+2
-        allowed[max(0,y1-margin):min(plane.height,y2+margin),
-                max(0,x1-margin):min(plane.width,x2+margin)]=True
-        old_ink=(style['mask']>0)
-        span=np.zeros_like(old_ink)
-        span[t:b,l:r]=True
-        residual=old_ink&span&~allowed&~changed
-        if residual.sum()>max(4,int(np.count_nonzero(old_ink&span)*.025)):
-            return False
-        all_edited=all(any(w['start']<item['end'] and w['end']>item['start'] for item in plan['edits'])
-                       for w in plane.line['words'])
-        if (all_edited or not plane.line['uncertain']) and any(read['confidence']>.72 and
-                _key(read['text'])!=_key(plan['expected']) and
-                len(_key(read['text']))>len(_key(plan['expected']))+(0 if all_edited else 1) for read in reads):
-            return False
-        regions=[(l,t,r,b),(max(l,x1-4),max(t,y1-4),min(r,x2+4),min(b,y2+4))]
-        success=False
-        for x,y,right,bottom in regions:
-            data=result[y:bottom,x:right]
-            if not data.size:continue
-            candidates=[Image.fromarray(data)]
-            # Use the actual composed pixels for an independent high-
-            # contrast read of low-resolution outlined/transparent glyphs.
-            fill=np.asarray(style['fill'],dtype=np.float32)
-            distance=np.linalg.norm(data[:,:,:3].astype(np.float32)-fill,axis=2)
-            mask=((distance<65)&(data[:,:,3]>100)).astype(np.uint8)*255
-            if np.count_nonzero(mask)>10:
-                candidates.append(Image.fromarray(mask).convert('RGB'))
-            for candidate in candidates:
-                if candidate.height<64:
-                    candidate=candidate.resize((max(2,round(candidate.width*64/candidate.height)),64),
-                                               Image.Resampling.LANCZOS)
-                for language in ('cyrillic','eslav'):
-                    try:text,confidence=recognize_crop(candidate,language=language)
-                    except LineOCRError:continue
-                    if _key(text)==target and confidence>=.55 and not _contains_profanity(text):
-                        success=True;break
-                if success:break
-            if success:break
-        if not success:return False
-    return bool(rendered)
+def _render_line(plane, current, style, plan, emit):
+    """Render the complete affected row with one typographic profile.
 
-
-def _render_line(plane,current,style,plan,emit):
-    styles=[style]+style.get('_alternatives',[])
-    had_render=False
-    def styled_plan(candidate):
-        if candidate.get('uppercase') is not True:return plan
-        edits=[dict(edit,replacement=edit['replacement'].upper()) for edit in plan['edits']]
-        expected=plane.line['text']
-        for edit in sorted(edits,key=lambda item:item['start'],reverse=True):
-            expected=expected[:edit['start']]+edit['replacement']+expected[edit['end']:]
-        return dict(plan,edits=edits,expected=expected)
+    The semantic edits remain word-level for accounting; the actual pixels
+    are committed as one row, including untouched words and punctuation.
+    """
+    styles = [style] + style.get('_alternatives', [])
+    had_render = False
     for candidate in styles:
-        candidate_plan=styled_plan(candidate)
-        proposed=current
-        rendered=[]
-        for edit in candidate_plan['edits']:
-            result=render_span(plane,proposed,candidate,edit['start'],edit['end'],edit['replacement'])
-            if result is None:break
-            proposed,evidence=result
-            rendered.append((edit,evidence))
-        if len(rendered)!=len(candidate_plan['edits']):continue
-        had_render=True
-        verified,reads=_verify_line(plane,proposed,candidate_plan)
-        if not verified:
-            verified=_verify_spans(plane,proposed,candidate_plan,rendered,candidate,reads)
-        emit({'stage':'line_verify','outcome':'verified' if verified else 'rejected',
-              'line_box':plane.line['box'],'font':candidate['font'],'score':candidate['score'],
-              'reads':[{k:v for k,v in read.items() if k!='text'} for read in reads]})
-        if verified:return proposed,rendered,candidate,None
-    # Individual CTC word boundaries can be too tight on connected type.
-    # Reflow the entire line only with the verified complete expected text.
-    untouched=[w for w in plane.line['words'] if not any(
-        w['start']<edit['end'] and w['end']>edit['start'] for edit in plan['edits'])]
-    for candidate in (styles[:2] if not untouched else []):
-        if candidate['score']<.61:continue
-        candidate_plan=styled_plan(candidate)
-        full=render_span(plane,current,candidate,0,len(plane.line['text']),candidate_plan['expected'])
-        if full is None:continue
-        reflow,evidence=full
-        had_render=True
-        verified,reads=_verify_line(plane,reflow,candidate_plan)
-        emit({'stage':'line_reflow','outcome':'verified' if verified else 'rejected',
-              'font':candidate['font'],'line_box':plane.line['box'],
-              'reads':[{k:v for k,v in read.items() if k!='text'} for read in reads]})
-        if verified:return reflow,[(edit,evidence) for edit in candidate_plan['edits']],candidate,None
-    return current,[],style,'verify_hold' if had_render else 'render_hold'
+        edits = [dict(edit, replacement=edit['replacement'].upper())
+                 if candidate.get('uppercase') is True else edit
+                 for edit in plan['edits']]
+        expected = apply_line_edits(plane.line, edits)
+        candidate_plan = dict(plan, edits=edits, expected=expected)
+        result = render_span(plane, current, candidate, 0,
+                             len(plane.line['text']), expected)
+        if result is None:
+            continue
+        proposed, evidence = result
+        had_render = True
+        verified, reads = _verify_line(plane, proposed, candidate_plan,
+                                       style=candidate, evidence=evidence)
+        emit({'stage': 'line_reflow', 'outcome': 'verified' if verified else 'rejected',
+              'line_box': plane.line['box'], 'font': candidate['font'],
+              'score': candidate['score'],
+              'reads': [{k: v for k, v in read.items() if k != 'text'} for read in reads]})
+        if verified:
+            evidence = dict(evidence, render_scope='line', rendered_text=expected)
+            return proposed, [(edit, evidence) for edit in edits], candidate, None
+    return current, [], style, 'verify_hold' if had_render else 'render_hold'
 
 
 def _blur(current,line,word,neighbours=()):
@@ -254,6 +202,25 @@ def _save(image,destination):
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
+
+
+def _related_style(line, style, references):
+    """Choose the closest compatible caption row for font evidence."""
+    l,t,r,b = line['box']
+    height = max(1,b-t)
+    compatible = []
+    for other, prior in references:
+        a,u,c,v = other['box']
+        old_height = max(1,v-u)
+        overlap = max(0,min(r,c)-max(l,a))/max(1,min(r-l,c-a))
+        separation = abs((t+b-u-v)/2)
+        if not (.67 <= height/old_height <= 1.50 and overlap >= .35
+                and separation <= 2.8*max(height,old_height)):
+            continue
+        if np.linalg.norm(np.asarray(prior['fill'])-np.asarray(style['fill'])) >= 42:
+            continue
+        compatible.append((separation/max(height,old_height), -prior['score'], prior))
+    return min(compatible,key=lambda item: item[:2])[2] if compatible else None
 
 
 def process_line_image(source,destination,*,progress=None,proposal_cache=None,diagnostic=None,
@@ -349,13 +316,13 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
     # Unchanged neighbouring captions provide valuable font/style evidence,
     # especially when the target consists of one unusual word.
     for line,plan in zip(lines,plans):
-        if plan['edits'] or plan['unresolved'] or len(_key(line['text']))<5 or line['confidence']<.74:
+        if plan['edits'] or plan['unresolved'] or len(_key(line['text']))<3 or line['confidence']<.74:
             continue
         if not any(.70<(line['box'][3]-line['box'][1])/max(1,target_line['box'][3]-target_line['box'][1])<1.45
                    for target_line,_ in targets):continue
         try:
             style=infer_style(LinePlane(original,line,lines))
-            if style is not None:previous_styles.append((line['box'][3]-line['box'][1],style))
+            if style is not None:previous_styles.append((line,style))
         except (ValueError,OSError):pass
     for line,plan in zip(lines,plans):
         line_targets=[word for word in line['words'] if word['profane']]
@@ -368,10 +335,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                 plane=LinePlane(original,line,lines)
                 style=infer_style(plane)
                 if style is not None:
-                    height=line['box'][3]-line['box'][1]
-                    related=next((prior for old_height,prior in reversed(previous_styles)
-                                  if .72<height/max(1,old_height)<1.40
-                                  and np.linalg.norm(np.asarray(prior['fill'])-np.asarray(style['fill']))<42),None)
+                    related=_related_style(line,style,previous_styles)
                     if related and related['font']!=style['font']:
                         style=infer_style(plane,preferred=related['font']) or style
                 if style is None:
@@ -382,7 +346,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                         diagnostics[reason]+=len(line_targets)
                     else:
                         current=proposed
-                        previous_styles.append((height,accepted_style))
+                        previous_styles.append((line,accepted_style))
                         for edit,evidence in rendered:
                             for word in edit['targets']:
                                 record={'text':word['text'],'replacement':edit['replacement'],

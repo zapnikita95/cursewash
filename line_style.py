@@ -507,20 +507,88 @@ def _vertical_slant(shape):
     return slopes
 
 
+def _ink_radius(mask):
+    """Measure stroke thickness with real zero pixels beyond the tight glyph.
+
+    Without this border the distance transform overestimates thick block
+    fonts. Supersampling retains fractional corrections for small captions.
+    """
+    expanded=cv2.resize(mask,(0,0),fx=3,fy=3,interpolation=cv2.INTER_LINEAR)
+    binary=np.pad((expanded>110).astype(np.uint8),3)
+    distances=cv2.distanceTransform(binary,cv2.DIST_L2,5)
+    positive=distances[distances>0]
+    return float(np.quantile(positive,.70)/3) if positive.size else 0.
+
+
+def _calibrate_weight(plane,mask,font):
+    """Estimate a shared weight correction from observed glyphs at source scale."""
+    deltas=[]
+    for char,(l,t,r,b) in plane.char_boxes:
+        token=char['text']
+        if len(token)!=1 or not token.isalpha() or char.get('confidence',0)<.58:
+            continue
+        observed=tight(mask[t:b,l:r])
+        reference=tight(glyph_mask(font,token))
+        if observed is None or reference is None:
+            continue
+        actual=observed[0]
+        ideal=reference[0]
+        height,width=actual.shape
+        if width<3 or height<6:
+            continue
+        predicted=cv2.resize(ideal,(width,height),interpolation=cv2.INTER_AREA)
+        if _dice(actual.astype(np.float32)/255,predicted.astype(np.float32)/255)<.56:
+            continue
+        actual_radius=_ink_radius(actual)
+        predicted_radius=_ink_radius(predicted)
+        if not min(actual_radius,predicted_radius):
+            continue
+        # The correction is measured in font-size units (the face at 100),
+        # not in a glyph's stretched 32x48 template coordinates.
+        scale=height/max(1,ideal.shape[0])
+        delta=(actual_radius-predicted_radius)/max(.04,scale)
+        deltas.append(float(np.clip(delta,-4.,4.)))
+    if len(deltas)<3:
+        return 0.,len(deltas)
+    return float(np.median(deltas)),len(deltas)
+
+
+def _adjust_weight(template,delta):
+    """Apply fractional emboldening to every glyph using one shared radius."""
+    radius=round(abs(delta)*3)
+    if radius<1:
+        return template
+    expanded=cv2.resize(template,(0,0),fx=3,fy=3,interpolation=cv2.INTER_LINEAR)
+    pad=radius+2
+    padded=np.pad(expanded,pad)
+    kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*radius+1,2*radius+1))
+    changed=cv2.dilate(padded,kernel) if delta>0 else cv2.erode(padded,kernel)
+    if delta<0:
+        # Keep a question mark's dot, an i-breve or a tiny comma alive.
+        count,labels,stats,_=cv2.connectedComponentsWithStats((padded>110).astype(np.uint8),8)
+        for index in range(1,count):
+            x,y,w,h,area=stats[index]
+            region=labels[y:y+h,x:x+w]==index
+            result=changed[y:y+h,x:x+w]
+            if np.count_nonzero((result>110)&region)<max(1,area*.48):
+                original=padded[y:y+h,x:x+w]
+                result[region]=np.maximum(result[region],original[region])
+    result=cv2.resize(changed[pad:-pad,pad:-pad],(template.shape[1],template.shape[0]),
+                      interpolation=cv2.INTER_AREA)
+    if np.count_nonzero(result>110)<np.count_nonzero(template>110)*.60:
+        return template
+    return result
+
+
 def _glyph_traits(plane,mask,font):
     observed_slants=[]
     template_slants=[]
-    weights=[]
     upright_scores=[]
     lowercase_scores=[]
     for token,shape,_,_ in _shape_observations(plane,mask):
         data=_template(font,token)
         if data is None:continue
         template,_=data
-        actual=cv2.distanceTransform((shape>.45).astype(np.uint8),cv2.DIST_L2,5)
-        ideal=cv2.distanceTransform((template>.45).astype(np.uint8),cv2.DIST_L2,5)
-        if actual.max()>0 and ideal.max()>0:
-            weights.append(float(np.quantile(actual[actual>0],.70)-np.quantile(ideal[ideal>0],.70)))
         if token.casefold() in 'бвгдежзийклмнпртуфцчшщьы':
             observed_slants.extend(_vertical_slant(shape))
             template_slants.extend(_vertical_slant(template))
@@ -530,7 +598,6 @@ def _glyph_traits(plane,mask,font):
             if upper is not None and lower is not None and _dice(upper[0],lower[0])<.87:
                 upright_scores.append(_dice(shape,upper[0]))
                 lowercase_scores.append(_dice(shape,lower[0]))
-    boldness=float(np.clip(np.median(weights),-1.6,1.6)) if len(weights)>=3 else 0.
     slant=0.
     if len(observed_slants)>=5 and len(template_slants)>=5:
         slant=float(np.clip(np.median(observed_slants)-np.median(template_slants),-.35,.42))
@@ -538,7 +605,7 @@ def _glyph_traits(plane,mask,font):
     if len(upright_scores)>=3:
         difference=float(np.median(np.asarray(upright_scores)-np.asarray(lowercase_scores)))
         if abs(difference)>.10:uppercase=difference>0
-    return boldness,slant,uppercase
+    return slant,uppercase
 
 
 def _source_glyph_support(plane,style,start,end):
@@ -551,7 +618,7 @@ def _source_glyph_support(plane,style,start,end):
     matched=0
     count=0
     for char,(l,t,r,b) in plane.char_boxes:
-        if not (start<=char['start'] and char['end']<=end and char['text'].isalpha()):continue
+        if not (start<=char['start'] and char['end']<=end and char['text'].strip()):continue
         token=char['text']
         data=tight(glyph_mask(style['font'],token))
         if not data:continue
@@ -728,24 +795,33 @@ def infer_style(plane, preferred=None):
     score,font,_,stretch,mask=choices[0]
     if preferred:
         alternative=next((choice for choice in choices if choice[1]==preferred),None)
-        if alternative and alternative[0]>=score-.13:
-            # Related lines with the same visual scale and ink can share one
-            # face when the alternate fit is almost as good.
-            score,font,_,stretch,mask=alternative
+        reliable=sum(char['text'].isalpha() and char.get('confidence',0)>=.65
+                     for char in plane.line.get('chars',[]))
+        tolerance=.18 if plane.line.get('uncertain') and reliable<4 else .13
+        if alternative and alternative[0]>=score-tolerance:
+            best_fill=np.median(plane.original[:,:,:3][mask>0],axis=0)
+            alternate_fill=np.median(plane.original[:,:,:3][alternative[-1]>0],axis=0)
+            if np.linalg.norm(best_fill-alternate_fill)<55:
+                # The caller selects a geometrically related row of similar
+                # colour. Its reliable typeface is stronger evidence when the
+                # affected row's OCR contains few trustworthy letters.
+                score,font,_,stretch,mask=alternative
     if score<.43:
         return None
     def profile(choice):
         rank,typeface,_,deformation,ink_mask=choice
         fill=tuple(map(int,np.median(plane.original[:,:,:3][ink_mask>0],axis=0)))
         stroke,outline=_outline(plane,ink_mask,fill)
-        boldness,observed_slant,uppercase=_glyph_traits(plane,ink_mask,typeface)
+        observed_slant,uppercase=_glyph_traits(plane,ink_mask,typeface)
+        weight_delta,weight_references=_calibrate_weight(plane,ink_mask,typeface)
         shear=_estimate_shear(plane,ink_mask,typeface)
         if abs(shear)<.08 and abs(observed_slant)>.11:shear=observed_slant
         unique={}
         for value,key,_,_,_ in choices:unique.setdefault(key,round(value,3))
         return {'font':typeface,'score':float(rank),'stretch':float(deformation),'mask':ink_mask,
                 'fill':fill,'stroke':stroke,'outline':outline,
-                'shear':shear,'boldness':boldness,'uppercase':uppercase,
+                'shear':shear,'boldness':weight_delta*.48,'uppercase':uppercase,
+                'weight_delta_em':weight_delta,'weight_references':weight_references,
                 'layout':_calibrate_layout(plane,ink_mask,typeface),
                 'ranking':list(unique.items())[:8]}
     selected=profile((score,font,'',stretch,mask))
@@ -767,6 +843,7 @@ def render_span(plane, current, style, start, end, replacement):
     if box is None or not replacement.strip():
         return None
     l,t,r,b=box
+    whole_row=start==0 and end==len(plane.line['text'])
     # Move the lexical boundary to a nearby valley between actual glyphs.
     # CTC boxes describe time steps, so their midpoint alone can clip the
     # adjacent letter when text is tightly condensed.
@@ -787,15 +864,20 @@ def render_span(plane, current, style, start, end, replacement):
     distance=np.linalg.norm(rgb-np.asarray(style['fill']),axis=2)
     direct=(distance<65)&(plane.original[t:b,l:r,3]>90)&plane.valid[t:b,l:r]
     target_boxes=[]
+    alphabet_boxes=[]
     for char,(x1,y1,x2,y2) in plane.char_boxes:
-        if not (start<=char['start'] and char['end']<=end and char['text'].isalpha()):continue
+        token=char['text']
+        if not (start<=char['start'] and char['end']<=end and
+                (token.strip() if whole_row else token.isalpha())):continue
         a,c=max(0,x1-l),min(r-l,x2-l)
         u,v=max(0,y1-t),min(b-t,y2-t)
         if a>=c or u>=v:continue
         target_boxes.append((a,u,c,v))
+        if token.isalpha():alphabet_boxes.append((a,u,c,v))
         existing=core[u:v,a:c]
         extra=direct[u:v,a:c]
-        if np.count_nonzero(existing)<max(3,existing.size*.035) and .02<float(np.mean(extra))<.55:
+        minimum=3 if token.isalpha() else 1
+        if np.count_nonzero(existing)<max(minimum,existing.size*.025) and .005<float(np.mean(extra))<.55:
             existing[extra]=255
     reliable_text=not plane.line.get('uncertain',False) and all(
         str(w.get('normalized',w['text'])).casefold().replace('ё','е')==w['text'].casefold().replace('ё','е')
@@ -804,6 +886,19 @@ def render_span(plane, current, style, start, end, replacement):
         support=_source_glyph_support(plane,style,start,end)
         if support is not None:
             constrained=cv2.bitwise_and(core,support[t:b,l:r])
+            if whole_row:
+                # A source component that matches a glyph is removed in its
+                # entirety. Cropping its pixels to a slightly off-centre
+                # CTC cell would leave the right half of О or a final dot.
+                count,labels,stats,_=cv2.connectedComponentsWithStats(core,8)
+                for idx,(cx,cy,cw,ch,area) in enumerate(stats[1:],1):
+                    component=labels==idx
+                    matched=int(np.count_nonzero(component&(constrained>0)))
+                    small=area<=max(8,int(plane.height**2*.09))
+                    in_caption=any(a<=cx+cw and cx<=c and u<=cy+ch and cy<=v
+                                   for a,u,c,v in target_boxes)
+                    if (matched>=max(2,area*.17) and area<=core.size*.27) or (small and in_caption):
+                        constrained[component]=255
             if np.count_nonzero(constrained)>.65*np.count_nonzero(core):core=constrained
     core=_letter_band(core)
     font=face(style['font'],100)
@@ -823,10 +918,10 @@ def render_span(plane, current, style, start, end, replacement):
     old_w,old_h=rx-lx,by-ly
     if old_h<5 or old_w<4:
         return None
-    if len(target_boxes)>=4:
+    if len(alphabet_boxes)>=4:
         complete=sum(np.count_nonzero(core[u:v,a:c])>=max(2,(v-u)*(c-a)*.014)
-                     for a,u,c,v in target_boxes)/len(target_boxes)
-        detected_width=max(c for _,_,c,_ in target_boxes)-min(a for a,_,_,_ in target_boxes)
+                     for a,u,c,v in alphabet_boxes)/len(alphabet_boxes)
+        detected_width=max(c for _,_,c,_ in alphabet_boxes)-min(a for a,_,_,_ in alphabet_boxes)
         if complete<.72 or old_w<detected_width*.67:return None
     # Near glyph edges include antialias and any outline. Ink removal is
     # constrained to the complete lexical span, with no rectangular fill.
@@ -933,32 +1028,56 @@ def render_span(plane, current, style, start, end, replacement):
     # height of the old word instead of expanding into the next line.
     scale=min(scale,old_h/max(1,old_shape.shape[0])*1.10)
     natural=old_w*new_shape.shape[1]/max(1,old_shape.shape[1])
-    available=max(3,old_w)
-    target_w=max(3,min(available,round(natural)))
-    # Center an entire caption or a short substitution within its original
-    # area; keep the baseline inferred from the source ink.
-    x=max(0,min(r-l-target_w,round((lx+rx-target_w)/2)))
+    stroke=style['stroke']
+    # The complete row is one typographic unit. Its measured source width
+    # and point size determine the new line's natural proportions. Longer
+    # phrases first use the detector padding and then scale both axes
+    # together; the same inter-letter spacing and weight apply to all words.
+    margin=min(plane.pad,max(2,round(old_h*.12))) if whole_row else 0
+    left_limit=max(0,lx-margin)
+    right_limit=min(r-l,rx+margin)
+    available=max(3,right_limit-left_limit)
+    fit_scale=min(1.,available/max(1,natural)) if whole_row else 1.
+    initial_height=new_shape.shape[0]*scale
+    if whole_row:
+        fit_scale=min(fit_scale,(b-t)/max(1,initial_height))
+    target_w=max(3,min(available,round(natural*fit_scale)))
+    target_h=max(1,min(b-t,round(initial_height*fit_scale)))
+    if whole_row:
+        stroke=max(1,round(stroke*fit_scale)) if stroke else 0
+    # Center the new row in the old ink area. Keep the original baseline
+    # when no reduction is needed; uniform scaling keeps the glyph aspect.
+    x=max(left_limit,min(right_limit-target_w,round((lx+rx-target_w)/2)))
     baseline=layout['baseline']-t if layout else by-old_bbox[3]*scale
-    target_h=max(4,min(b-t,round(new_shape.shape[0]*scale)))
-    y=max(0,min(b-t-target_h,round(baseline+new_bbox[1]*scale)))
+    effective_scale=scale*fit_scale
+    y=max(0,min(b-t-target_h,round(baseline+new_bbox[1]*effective_scale)))
     valid_rows=np.where(np.mean(plane.valid[t:b,l+x:l+x+target_w],axis=1)>.96)[0]
     if len(valid_rows):
-        target_h=max(3,min(target_h,int(valid_rows[-1]-valid_rows[0]+1)))
+        row_height=int(valid_rows[-1]-valid_rows[0]+1)
+        if whole_row and row_height<target_h:
+            uniform=row_height/max(1,target_h)
+            target_w=max(3,round(target_w*uniform))
+            target_h=row_height
+            fit_scale*=uniform
+            effective_scale*=uniform
+            stroke=max(1,round(stroke*uniform)) if stroke else 0
+            x=max(left_limit,min(right_limit-target_w,round((lx+rx-target_w)/2)))
+        else:
+            target_h=max(1,min(target_h,row_height))
         y=max(int(valid_rows[0]),min(y,max(int(valid_rows[0]),int(valid_rows[-1])+1-target_h)))
     target_h=max(1,min(target_h,b-t-y))
+    if target_h<4:
+        return None
     template=cv2.resize(new_shape,(target_w,target_h),interpolation=cv2.INTER_AREA)
-    weight=round(style.get('boldness',0.)*target_h/48)
-    if weight:
-        kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*abs(weight)+1,2*abs(weight)+1))
-        candidate=cv2.dilate(template,kernel) if weight>0 else cv2.erode(template,kernel)
-        if np.count_nonzero(candidate)>np.count_nonzero(template)*.55:
-            template=candidate
+    weight_delta=style.get('weight_delta_em',0.)*effective_scale
     layer=np.zeros(core.shape,dtype=np.uint8)
     layer[y:y+target_h,x:x+target_w]=template
+    if abs(weight_delta)>=1/6:
+        layer=_adjust_weight(layer,weight_delta)
     outline=np.zeros_like(layer)
-    if style['stroke'] and style['outline']:
-        radius=style['stroke']
-        outline=cv2.dilate(layer,np.ones((2*radius+1,2*radius+1),np.uint8))
+    if stroke and style['outline']:
+        kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*stroke+1,2*stroke+1))
+        outline=cv2.dilate(layer,kernel)
     restored=np.dstack((rgb,alpha))
     image=Image.fromarray(restored,'RGBA')
     for mask,color in ((outline,style['outline']), (layer,style['fill'])):
@@ -974,7 +1093,9 @@ def render_span(plane, current, style, start, end, replacement):
     if changed is None:
         return None
     evidence={key:style[key] for key in ('font','score','stretch','fill','stroke','outline','ranking','shear','layout','boldness')}
-    evidence.update(box=changed,method='line_style_glyph_fit',width_ratio=round(target_w/max(1,natural),3))
+    evidence.update(box=changed,method='line_style_glyph_fit',width_ratio=round(target_w/max(1,natural),3),
+                    whole_row=whole_row,fit_scale=round(fit_scale,3),rendered_stroke=stroke,
+                    weight_delta_px=round(weight_delta,3),weight_references=style.get('weight_references',0))
     evidence['plane_span']=[int(l),int(t),int(r),int(b)]
     evidence['plane_new_ink']=[int(l+x),int(t+y),int(l+x+target_w),int(t+y+target_h)]
     return proposed,evidence

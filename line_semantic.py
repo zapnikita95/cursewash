@@ -75,7 +75,7 @@ def _canonical_text(line):
 def _whole_exclamation(canonical, original):
     for pattern, replacement in _EXCLAMATIONS:
         if pattern.fullmatch(canonical):
-            suffix = re.search(r'[!?…]{1,3}\s*$', original)
+            suffix = re.search(r'[!?….,]+\s*$', original)
             return _case_like(replacement, original.rstrip('!?…., ')) + (suffix.group().strip() if suffix else '')
     return None
 
@@ -148,6 +148,31 @@ def _validate_model_choice(context, token, replacement):
     def proposer(source, target):
         return {'candidates': [{'replacement': replacement, 'reasons': []}], 'reasons': []}
     return guarded_model_replacement(context, token, proposer=proposer, allow_fallback=True)
+
+
+def apply_line_edits(line, edits):
+    """Apply semantic intervals and restore OCR-identified word boundaries."""
+    text = line['text']
+    # The OCR tokenizer can correctly infer two words that the recognizer
+    # wrote without a whitespace (e.g. "Тыебанутый"). A row renderer must
+    # draw them separately, using the original word offsets as evidence.
+    insertions = []
+    words = sorted(line.get('words', []), key=lambda word: word['start'])
+    for left, right in zip(words, words[1:]):
+        boundary = left['end']
+        if boundary != right['start'] or not 0 < boundary < len(text):
+            continue
+        if not (text[boundary-1].isalnum() and text[boundary].isalnum()):
+            continue
+        if any(edit['start'] < boundary < edit['end'] for edit in edits):
+            continue
+        if any(edit['start'] == boundary or edit['end'] == boundary for edit in edits):
+            insertions.append({'start': boundary, 'end': boundary, 'replacement': ' '})
+    # For equal start positions replace the source word before inserting a
+    # separator at its start, so offsets always refer to the unchanged OCR.
+    for edit in sorted([*edits, *insertions], key=lambda item: (item['start'], item['end']), reverse=True):
+        text = text[:edit['start']] + edit['replacement'] + text[edit['end']:]
+    return text
 
 
 def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic=None,
@@ -285,8 +310,5 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                     result['unresolved']=[]
             except Exception:
                 pass
-        text = result['expected']
-        for edit in sorted(result['edits'], key=lambda item: item['start'], reverse=True):
-            text = text[:edit['start']] + edit['replacement'] + text[edit['end']:]
-        result['expected'] = text
+        result['expected'] = apply_line_edits(lines[i], result['edits'])
     return output

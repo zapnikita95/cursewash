@@ -41,6 +41,7 @@ class LineStyleTests(unittest.TestCase):
         style=infer_style(plane)
         self.assertIsNotNone(style)
         self.assertGreater(min(style['fill']),180)
+        self.assertGreater(style['stroke'],0)
         self.assertLessEqual(style['stroke'],5)
         result=render_span(plane,source,style,0,len(line['text']),'БЛИН')
         self.assertIsNotNone(result)
@@ -51,6 +52,20 @@ class LineStyleTests(unittest.TestCase):
         self.assertFalse(changes.any())
         self.assertLess(np.count_nonzero(np.asarray(output)[:,:,3]),
                         (r-l)*(b-t)*.90)
+
+    def test_full_row_uses_uniform_fit_and_keeps_outline(self):
+        source, line = caption()
+        plane = LinePlane(source, line)
+        style = infer_style(plane)
+        result = render_span(plane, source, style, 0, len(line['text']), 'ВОТ ЭТО ДА?')
+        self.assertIsNotNone(result)
+        output, evidence = result
+        self.assertTrue(evidence['whole_row'])
+        self.assertLess(evidence['fit_scale'], 1.0)
+        self.assertAlmostEqual(evidence['width_ratio'], evidence['fit_scale'], delta=.03)
+        self.assertGreater(evidence['rendered_stroke'], 0)
+        self.assertGreater(evidence['weight_references'], 0)
+        self.assertEqual(output.size, source.size)
 
     def test_neighbouring_row_protected_even_when_detector_boxes_overlap(self):
         source,line=caption()
@@ -80,6 +95,47 @@ class LineStyleTests(unittest.TestCase):
                 patch('line_image_pipeline.tesseract_ocr',return_value=[]):
             accepted,_=_verify_line(plane,source,plan)
         self.assertFalse(accepted)
+
+    def test_entire_affected_row_is_rendered_in_one_call(self):
+        from types import SimpleNamespace
+        from line_image_pipeline import _render_line
+
+        text = 'КТО НАХУЙ?!'
+        source = Image.new('RGBA', (160, 80))
+        target = {'text': 'НАХУЙ', 'start': 4, 'end': 9, 'profane': True}
+        plane = SimpleNamespace(line={'text': text, 'box': [0, 0, 150, 40],
+                                    'words': [{'text': 'КТО', 'start': 0, 'end': 3},
+                                              target]})
+        plan = {'expected': 'КТО ВООБЩЕ?!', 'edits': [
+            {'start': 4, 'end': 9, 'replacement': 'ВООБЩЕ', 'targets': [target]}]}
+        style = {'font': 'arial.ttf', 'score': .9, 'uppercase': True}
+        evidence = {'box': [1, 2, 140, 38]}
+        with patch('line_image_pipeline.render_span', return_value=(source, evidence)) as render, \
+                patch('line_image_pipeline._verify_line', return_value=(True, [])) as verify:
+            _, rendered, _, reason = _render_line(plane, source, style, plan, lambda *_: None)
+        render.assert_called_once_with(plane, source, style, 0, len(text), 'КТО ВООБЩЕ?!')
+        self.assertEqual(verify.call_args.args[2]['expected'], 'КТО ВООБЩЕ?!')
+        self.assertIsNone(reason)
+        self.assertEqual(rendered[0][1]['render_scope'], 'line')
+        self.assertEqual(rendered[0][1]['rendered_text'], 'КТО ВООБЩЕ?!')
+        self.assertEqual(rendered[0][0]['targets'], [target])
+
+    def test_failed_full_row_does_not_commit_a_word_only_rewrite(self):
+        from types import SimpleNamespace
+        from line_image_pipeline import _render_line
+
+        text = 'ТЫ ЕБАНУТЫЙ?'
+        source = Image.new('RGBA', (160, 80))
+        plane = SimpleNamespace(line={'text': text, 'box': [0, 0, 150, 40], 'words': []})
+        plan = {'expected': 'ТЫ ЧОКНУТЫЙ?', 'edits': [
+            {'start': 3, 'end': len(text)-1, 'replacement': 'ЧОКНУТЫЙ', 'targets': []}]}
+        style = {'font': 'arial.ttf', 'score': .9}
+        with patch('line_image_pipeline.render_span', return_value=None) as render:
+            result, rendered, _, reason = _render_line(plane, source, style, plan, lambda *_: None)
+        render.assert_called_once_with(plane, source, style, 0, len(text), 'ТЫ ЧОКНУТЫЙ?')
+        self.assertIs(result, source)
+        self.assertEqual(rendered, [])
+        self.assertEqual(reason, 'render_hold')
 
     @unittest.skipUnless(is_available(),'Local OCR models not installed')
     def test_normal_rewrite_and_blur_both_process_source(self):
