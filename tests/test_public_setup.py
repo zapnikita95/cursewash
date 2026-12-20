@@ -20,7 +20,7 @@ class PublicSetupTests(unittest.TestCase):
     def test_contextual_replacement_without_model(self):
         unavailable = lambda *a, **k: {'status': 'hold', 'reasons': ['model_unavailable']}
         for source, target in [('ты идёшь нахуй', 'нахуй'), ('он отпиздил его', 'отпиздил'),
-                               ('это полная хуйня', 'хуйня'), ('рассказ бывалого пиздабола', 'пиздабола')]:
+                               ('это полная хуйня', 'хуйня'), ('Ёбать ты молодец', 'Ёбать'), ('рассказ бывалого пиздабола', 'пиздабола')]:
             with self.subTest(source=source):
                 result = guarded_model_replacement(source, target, proposer=unavailable, allow_fallback=True)
                 self.assertIsNotNone(result)

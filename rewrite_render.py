@@ -171,7 +171,17 @@ def render_flat_word(source:Image.Image, blurred:Image.Image, candidate:dict, re
  near_dark=cv2.dilate(dark.astype('uint8'),np.ones((7,7),dtype='uint8'))>0
  coloured=(hsv[:,:,1]>100)&(hsv[:,:,2]>135)&(distance>20)&near_dark&local
  if np.count_nonzero(coloured)>max(20,int(np.count_nonzero(local)*.02)):return None
- mask=cv2.dilate(dark.astype('uint8'),np.ones((3,3),dtype='uint8'))>0;mask &= local
+ # Include the antialiased edge of the letters. The background around the
+ # word already passed the light-field check, so a nearby darker contour
+ # is part of the old text rather than an unrelated paper feature.
+ if h>25:
+  gray=cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY)
+  background=float(np.median(gray[bright&rim]))
+  halo=(gray<min(225,background-12))&near_dark&local
+  mask=cv2.dilate((dark|halo).astype('uint8'),np.ones((5,5),dtype='uint8'))>0
+ else:
+  mask=cv2.dilate(dark.astype('uint8'),np.ones((3,3),dtype='uint8'))>0
+ mask &= local
  if np.count_nonzero(mask)>.65*np.count_nonzero(local):return None
  # Reconstruct the existing paper or background texture instead of painting
  # white rectangles. A sparse small word is rendered in a lighter rounded face.
@@ -180,7 +190,8 @@ def render_flat_word(source:Image.Image, blurred:Image.Image, candidate:dict, re
  except cv2.error:return None
  im=Image.fromarray(out,'RGBA');draw=ImageDraw.Draw(im)
  sparse=np.count_nonzero(dark)/max(1,np.count_nonzero(local))<.16 and h<=25
- font_path=FONT_ROOT/('comic.ttf' if sparse else 'arialbd.ttf')
+ font_path=_match_light_font(source,candidate['word_box'],candidate.get('text',''),
+     FONT_ROOT/('comic.ttf' if sparse else 'arialbd.ttf'),candidate.get('style_neighbors',()),dark_ink=True)
  if not font_path.is_file():return None
  available_width=box[2]-box[0]-2;available_height=box[3]-box[1]-2;chosen=None
  for size in range(min(140,max(12,math.ceil(h*1.35))),9,-1):
@@ -216,7 +227,7 @@ def _font_template(name,text):
  except (OSError,ValueError):return None
 
 
-def _match_light_font(source, word_box, target, default, neighbors=()):
+def _match_light_font(source, word_box, target, default, neighbors=(), *, dark_ink=False):
  """Match typeface to the target and readable neighbors on the same line."""
  samples=[];neighbor_slants=[]
  def add(box, text, weight):
@@ -229,10 +240,12 @@ def _match_light_font(source, word_box, target, default, neighbors=()):
    if x2<=x1 or y2<=y1:return
    core=np.asarray(source.crop((max(0,math.floor(x1)),max(0,math.floor(y1)),min(W,math.ceil(x2)),min(H,math.ceil(y2)))).convert('RGB'))
    if not core.size:return
+   if dark_ink:core=255-core
    mask=(core.min(axis=2)>175)&((core.max(axis=2).astype(int)-core.min(axis=2))<65)
    observed=_normalize_font_mask(mask)
    if observed is None or np.mean(observed)>.75:return
    variants=[letters]
+   if dark_ink and letters.islower():variants.append(letters.capitalize())
    if letters[-1:].lower()=='и':variants.append(letters[:-1]+('Й' if letters[-1].isupper() else 'й'))
    samples.append((variants,observed,weight))
    if weight>1:
@@ -255,6 +268,8 @@ def _match_light_font(source, word_box, target, default, neighbors=()):
  names={default.name,'arial.ttf','arialbd.ttf','ariali.ttf','arialbi.ttf','ariblk.ttf','impact.ttf',
         'georgia.ttf','georgiab.ttf','georgiaz.ttf','georgiai.ttf','times.ttf','timesbd.ttf','timesi.ttf','timesbi.ttf',
         'cambria.ttc','cambriab.ttf','cambriai.ttf','cambriaz.ttf','comic.ttf','comicbd.ttf','tahoma.ttf','tahomabd.ttf'}
+ if dark_ink:
+  names.update(('segoesc.ttf','segoescb.ttf','segoepr.ttf','segoeprb.ttf','Gabriola.ttf','comici.ttf','comicz.ttf','calibrii.ttf','calibriz.ttf'))
  scores={}
  for name in sorted(names):
   if not (FONT_ROOT/name).is_file():continue
@@ -285,7 +300,7 @@ def _match_light_font(source, word_box, target, default, neighbors=()):
    winner=max(italic_scores,key=italic_scores.get)
    if italic_scores[winner]>=.42:return FONT_ROOT/winner
  best=max(scores,key=scores.get)
- threshold=.60 if len(samples)>1 else .66
+ threshold=(.52 if len(samples)>1 else .60) if dark_ink else (.60 if len(samples)>1 else .66)
  margin=.04 if len(samples)>1 else .07
  if scores[best]>=threshold and scores[best]>=scores.get(default.name,0)+margin:return FONT_ROOT/best
  if upright and default.name in companions and (FONT_ROOT/companions[default.name]).is_file():

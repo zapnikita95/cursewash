@@ -36,6 +36,12 @@ py -3.12 -m venv .venv
 $env:TESSERACT_CMD = "C:\Program Files\Tesseract-OCR\tesseract.exe"
 ~~~~
 
+Для дополнительного распознавания декоративного и плохо читаемого текста можно скачать [точную русскую модель Tesseract](https://github.com/tesseract-ocr/tessdata_best/blob/main/rus.traineddata) в отдельную папку, например C:\models\tessdata-best. Укажите путь к папке с файлом rus.traineddata:
+
+~~~~powershell
+$env:CURSEWASH_TESSDATA_BEST = "C:\models\tessdata-best"
+~~~~
+
 Один раз загрузите модели EasyOCR для русского и английского языков:
 
 ~~~~powershell

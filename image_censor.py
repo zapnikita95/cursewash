@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import argparse
 import csv
+import os
+import shutil
 from functools import lru_cache
 from io import BytesIO, StringIO
 import json
 import math
-import os
-import shutil
 import re
 import subprocess
 import statistics
@@ -43,25 +43,26 @@ def easy_ocr(image: Image.Image) -> list[dict]:
     return words
 
 
-def tesseract_ocr(image: Image.Image, psm: str = '11', *, glyphs_if_profanity: bool = False) -> list[dict]:
+def tesseract_ocr(image: Image.Image, psm: str = '11', *, glyphs_if_profanity: bool = False, tessdata_dir=None) -> list[dict]:
     """Use the locally installed Tesseract, returning source-image coordinates."""
     root = Path(__file__).parent / 'ocr-tools' / 'tesseract'
     bundled = root / 'tesseract.exe'
     executable = os.environ.get('TESSERACT_CMD') or shutil.which('tesseract') or (str(bundled) if bundled.is_file() else None)
     if not executable:
         raise RuntimeError('Install Tesseract and Russian language data; set TESSERACT_CMD if needed.')
-    tessdata = os.environ.get('TESSDATA_PREFIX') or (str(root / 'tessdata') if (root / 'tessdata').is_dir() else None)
+    tessdata = str(tessdata_dir) if tessdata_dir is not None else (os.environ.get('TESSDATA_PREFIX') or (str(root / 'tessdata') if (root / 'tessdata').is_dir() else None))
     data_args = ['--tessdata-dir', tessdata] if tessdata else []
     data = BytesIO()
     image.save(data, format='PNG')
     result = subprocess.run(
         [str(executable), 'stdin', 'stdout', *data_args,
-         '-l', 'rus', '--psm', str(psm), 'tsv'],
+         '-l', 'rus', '--psm', str(psm), '-c', 'tessedit_create_tsv=1'],
         input=data.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         check=True, timeout=60, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     rows = csv.DictReader(StringIO(result.stdout.decode('utf-8-sig')), delimiter='\t', quoting=csv.QUOTE_NONE)
     words = [{'text': row['text'].strip(), 'x': int(row['left']), 'y': int(row['top']),
-              'width': int(row['width']), 'height': int(row['height'])}
+              'width': int(row['width']), 'height': int(row['height']),
+              'confidence': max(0.,float(row.get('conf') or 0)/100)}
              for row in rows if row.get('level') == '5' and row.get('text', '').strip()]
     # For broad fallback scans, most regions contain no match. Avoid a second
     # Tesseract process until word recognition actually needs glyph locations.
@@ -104,6 +105,26 @@ def _correct_tesseract_word(word: dict) -> dict:
         # use word proportions rather than associate the wrong characters.
         word.pop('glyphs', None)
     return word
+
+
+def _tighten_raw_line_word(image: Image.Image, word: dict) -> dict:
+    """Tighten loose raw-line bounds when dark ink is isolated on a light field."""
+    import numpy as np
+    x,y,w,h=(int(word[k]) for k in ('x','y','width','height'))
+    if w<8 or h<8 or x<0 or y<0 or x+w>image.width or y+h>image.height:return word
+    gray=np.asarray(image.crop((x,y,x+w,y+h)).convert('L'))
+    dark=gray<160
+    if np.mean(gray>195)<.55 or not .025<=np.mean(dark)<=.50:return word
+    yy,xx=np.nonzero(dark)
+    left=max(0,int(xx.min())-2);right=min(w,int(xx.max())+3)
+    top=max(0,int(yy.min())-2);bottom=min(h,int(yy.max())+3)
+    if right-left<.55*w or bottom-top<.30*h:return word
+    return dict(word,x=x+left,y=y+top,width=right-left,height=bottom-top)
+
+
+def _accurate_tesseract_dir():
+    location=Path(os.environ.get('CURSEWASH_TESSDATA_BEST') or (Path(__file__).parent/'ocr-tools'/'tessdata-best'))
+    return location if (location/'rus.traineddata').is_file() else None
 
 
 def blur_detected(image: Image.Image, word: dict):
@@ -178,14 +199,14 @@ def blur_detected(image: Image.Image, word: dict):
 
 
 
-def _confirm_large_short_rotated(scan, word, image_size):
-    """Reread implausibly large two/three-letter detections before blurring."""
+def _confirm_large_short_rotated(scan, word, image_size, *, force=False):
+    """Reread oversized short detections or ones conflicting with clean OCR."""
     letters = ''.join(re.findall(r'[А-Яа-яЁё]', str(word.get('text','')))).casefold().replace('ё','е')
-    if len(letters) not in (2,3):
+    if not force and len(letters) not in (2,3):
         return True
     w, h = float(word['width']), float(word['height'])
     iw, ih = image_size
-    if w*h <= iw*ih*.07 and h <= ih*.3:
+    if not force and w*h <= iw*ih*.07 and h <= ih*.3:
         return True
     x, y = float(word['x']), float(word['y'])
     box = (max(0,int(x)-8),max(0,int(y)-8),min(scan.width,math.ceil(x+w)+8),min(scan.height,math.ceil(y+h)+8))
@@ -203,7 +224,7 @@ def _confirm_large_short_rotated(scan, word, image_size):
     return False
 
 
-def _rotated_text_fallback_small(image: Image.Image, changed_mask: Image.Image | None = None, rewrite_candidates: list | None = None) -> list[dict]:
+def _rotated_text_fallback_small(image: Image.Image, changed_mask: Image.Image | None = None, rewrite_candidates: list | None = None, clean_boxes=()) -> list[dict]:
     """Try slightly tilted text in overlapping windows; preserve surrounding pixels."""
     width, height = image.size
     if min(width, height) < 80:
@@ -265,6 +286,15 @@ def _rotated_text_fallback_small(image: Image.Image, changed_mask: Image.Image |
                         if not bbox:
                             continue
                         candidate = [x+bbox[0], y+bbox[1], x+bbox[2], y+bbox[3]]
+                        area=(candidate[2]-candidate[0])*(candidate[3]-candidate[1])
+                        conflict=any(max(0,min(r,candidate[2])-max(l,candidate[0]))*
+                                     max(0,min(b,candidate[3])-max(t,candidate[1])) >= .35*area
+                                     for l,t,r,b in clean_boxes)
+                        # A rotated window may cut an ordinary word into an
+                        # apparent obscene stem. Check the actual word again
+                        # before painting over a known clean word.
+                        if conflict and not _confirm_large_short_rotated(scan,word,(width,height),force=True):
+                            continue
                         def overlaps_previous(other):
                             l, top, r, bottom = other['box']
                             area = max(0, min(r,candidate[2])-max(l,candidate[0]))*max(0,min(bottom,candidate[3])-max(top,candidate[1]))
@@ -315,11 +345,11 @@ def _rotated_text_fallback_small(image: Image.Image, changed_mask: Image.Image |
     return all_matches
 
 
-def _rotated_text_fallback(image: Image.Image, rewrite_candidates: list | None = None) -> list[dict]:
+def _rotated_text_fallback(image: Image.Image, rewrite_candidates: list | None = None, *, clean_boxes=()) -> list[dict]:
     """Search at bounded resolution, mapping only the blur mask back to source."""
     width, height = image.size
     if max(width, height) <= 1200:
-        return _rotated_text_fallback_small(image, rewrite_candidates=rewrite_candidates)
+        return _rotated_text_fallback_small(image, rewrite_candidates=rewrite_candidates,clean_boxes=clean_boxes)
     result = []
     original_alpha = image.getchannel('A')
     for target in (1200, 512):
@@ -328,7 +358,8 @@ def _rotated_text_fallback(image: Image.Image, rewrite_candidates: list | None =
         work = image.resize(size, Image.Resampling.LANCZOS)
         changed = Image.new('L', size)
         scaled_candidates=[] if rewrite_candidates is not None else None
-        found = _rotated_text_fallback_small(work, changed, rewrite_candidates=scaled_candidates)
+        scaled_clean=[(l*size[0]/width,t*size[1]/height,r*size[0]/width,b*size[1]/height) for l,t,r,b in clean_boxes]
+        found = _rotated_text_fallback_small(work, changed, rewrite_candidates=scaled_candidates,clean_boxes=scaled_clean)
         if not found or not changed.getbbox():
             continue
         mask = changed.resize(image.size, Image.Resampling.NEAREST)
@@ -598,9 +629,15 @@ def _rewrite_style_neighbors(target, words, scale, pad):
                     and horizontal_overlap>=.25*min(w,rw)):
                 adjacent.append((vertical_gap,-len(text),{'text':text,'box':box,'relation':'adjacent_line'}))
     selected=[]
-    for _,_,item in sorted(neighbors or adjacent,key=lambda item:item[:2]):
+    # A two-letter neighbour alone offers little information about typeface;
+    # supplement it with a readable caption on the adjacent line.
+    style_pool=sorted(neighbors,key=lambda item:item[:2])
+    if not any(len(item[2]['text'])>=3 for item in neighbors):
+        style_pool.extend(sorted(adjacent,key=lambda item:item[:2]))
+    for _,_,item in style_pool:
         b=item['box']
-        if any(max(b[0],v['box'][0])<min(b[2],v['box'][2]) for v in selected):continue
+        if any(max(b[0],v['box'][0])<min(b[2],v['box'][2]) and
+               max(b[1],v['box'][1])<min(b[3],v['box'][3]) for v in selected):continue
         selected.append(item)
         if len(selected)>=3:break
     return selected
@@ -669,9 +706,13 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
         # margins avoid merging adjacent lines; a compressed horizontal scale
         # helps stretched lettering. Deduplicate against already detected words.
         refined=[]
+        raw_line_words=[]
+        raw_line_matches=[]
         candidates = [line for line in easy if len(str(line.get('text','')).strip()) >= 3
-                      and (len(str(line.get('text','')).split()) >= 3 or
-                           float(line.get('confidence', 1)) < .65)]
+                      and (len(str(line.get('text','')).split()) >= 2 or
+                           float(line.get('confidence', 1)) < .65 or
+                           (re.search(r'[А-Яа-яЁё]',str(line.get('text',''))) and
+                            re.search(r'[A-Za-z]',str(line.get('text','')))))]
         # A tiny OCR string occupying a wide box can mean several letters
         # were dropped entirely, even when EasyOCR detected the same region.
         short_tess = [word for word in tess if len(str(word.get('text','')).strip()) <= 2
@@ -689,23 +730,65 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
             if w > width*.65 and x1 < width*.12: x1=0
             if w > width*.65 and width-x2 < width*.12: x2=width
             if x2<=x1 or y2<=y1:continue
-            crop=Image.new('RGB',(x2-x1,y2-y1),'white')
-            rgba=original.crop((x1,y1,x2,y2))
-            crop.paste(rgba,(0,0),rgba.getchannel('A'))
-            for sx,sy in ((2,2),(1,2),(.5,2)):
+            # Raw-line segmentation also reads connected and decorative
+            # scripts that the usual line segmentation can misinterpret. Give
+            # swashes and ascenders extra room so they aren't clipped.
+            for sx,sy,psm in ((2,2,'7'),(1,2,'7'),(.5,2,'7'),(2,2,'13')):
+                extra=max(0,min(24,max(8,int(h*.25)))-margin) if psm=='13' else 0
+                cx1=max(0,x1-extra);cy1=max(0,y1-extra)
+                cx2=min(width,x2+extra);cy2=min(height,y2+extra)
+                crop=Image.new('RGB',(cx2-cx1,cy2-cy1),'white')
+                rgba=original.crop((cx1,cy1,cx2,cy2))
+                crop.paste(rgba,(0,0),rgba.getchannel('A'))
                 sample=crop.resize((max(1,round(crop.width*sx)),max(1,round(crop.height*sy))),Image.Resampling.LANCZOS)
                 factor_x=sample.width/crop.width;factor_y=sample.height/crop.height
-                for found in tesseract_ocr(sample,psm='7'):
+                mapped=[]
+                for found in tesseract_ocr(sample,psm=psm):
                     found=_correct_tesseract_word(found)
-                    if not is_profanity(found.get('text','')):continue
+                    if psm=='13':
+                        text=str(found.get('text',''))
+                        trimmed=text.lstrip("_`~")
+                        if trimmed!=text and re.fullmatch(r'[А-Яа-яЁё]+',trimmed) and is_profanity(trimmed):
+                            found=dict(found,text=trimmed,ocr_text=text)
+                            found.pop('glyphs',None)
+                        else:
+                            found=dict(found)
+                        found=_tighten_raw_line_word(sample,found)
                     for glyph in found.get('glyphs',[]):
-                        for key in ('left','right'):glyph[key]=x1+glyph[key]/factor_x
-                        for key in ('top','bottom'):glyph[key]=y1+glyph[key]/factor_y
-                    found.update(x=(x1+found['x']/factor_x)*scale+pad,
-                        y=(y1+found['y']/factor_y)*scale+pad,
+                        for key in ('left','right'):glyph[key]=cx1+glyph[key]/factor_x
+                        for key in ('top','bottom'):glyph[key]=cy1+glyph[key]/factor_y
+                    found.update(x=(cx1+found['x']/factor_x)*scale+pad,
+                        y=(cy1+found['y']/factor_y)*scale+pad,
                         width=found['width']/factor_x*scale,height=found['height']/factor_y*scale)
+                    mapped.append(found)
+                added=[]
+                for found in mapped:
+                    if not is_profanity(found.get('text','')):continue
                     if not any(is_profanity(other.get('text','')) and overlaps(found,other) for other in tess+refined):
-                        refined.append(found)
+                        refined.append(found);added.append(found)
+                if psm=='13' and collect_rewrite:
+                    # Preserve the successful line's independent word boxes
+                    # and text for contextual rewriting and style matching.
+                    context_words=[{'text':str(item['text']),
+                        'x':(item['x']-pad)/scale,'y':(item['y']-pad)/scale,
+                        'width':item['width']/scale,'height':item['height']/scale}
+                        for item in mapped if re.fullmatch(r'[А-Яа-яЁё]{2,30}',str(item.get('text','')))]
+                    for found in added:
+                        found['_context_words']=context_words
+                    raw_line_matches.extend(added)
+                    for found in mapped:
+                        if not re.fullmatch(r'[А-Яа-яЁё]{2,30}',str(found.get('text',''))) or is_profanity(found['text']):continue
+                        if not any(overlaps(found,other) for other in raw_line_words):
+                            raw_line_words.append(found)
+        for target in raw_line_matches:
+            for found in raw_line_words:
+                xgap=max(0,max(target['x'],found['x'])-min(target['x']+target['width'],found['x']+found['width']))
+                ygap=max(0,max(target['y'],found['y'])-min(target['y']+target['height'],found['y']+found['height']))
+                if xgap>max(target['width'],found['width'])*.4 or ygap>max(target['height'],found['height'])*1.25:continue
+                item={'text':found['text'],'x':(found['x']-pad)/scale,'y':(found['y']-pad)/scale,
+                      'width':found['width']/scale,'height':found['height']/scale}
+                if item not in target['_context_words']:target['_context_words'].append(item)
+                if not any(overlaps(found,other) for other in refined):refined.append(found)
         # Separate saturated foreground colours from outlines/backgrounds. This
         # is deliberately independent of the word or sticker identity: colour
         # windows overlap so lettering spanning a hue boundary is still read.
@@ -838,6 +921,47 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
                             len(str(found.get('text','')).strip('.,!?')))]
                 if not any(is_profanity(other.get('text','')) and overlaps(found,other) for other in tess+refined):
                     refined.append(found)
+        # A slower, independent Russian trained-data model can recover a
+        # word missed by the fast engine. Run it only on a clean result or
+        # a detected but morphologically unreadable word.
+        best_path=_accurate_tesseract_dir()
+        if best_path is not None:
+            try:
+                morph=_rewrite_context_dictionary()
+                def known(word):
+                    token=str(word.get('text','')).strip('.,!?…:;«»"_`')
+                    return bool(re.fullmatch(r'[А-Яа-яЁё]+',token)) and morph.word_is_known(token.casefold())
+                seen=[word for word in tess+refined+easy if is_profanity(word.get('text',''))]
+                if not seen or any(not known(word) for word in seen):
+                    ratio=min(2.,1280/max(width,height))
+                    sample_size=(max(1,round(width*ratio)),max(1,round(height*ratio)))
+                    sample=Image.new('RGB',sample_size,'white')
+                    rgba=original.resize(sample_size,Image.Resampling.LANCZOS)
+                    sample.paste(rgba,mask=rgba.getchannel('A'))
+                    sx,sy=sample.width/width,sample.height/height
+                    accurate=tesseract_ocr(sample,'11',glyphs_if_profanity=True,tessdata_dir=best_path)
+                    context_words=[{'text':item['text'],'x':item['x']/sx,'y':item['y']/sy,
+                                    'width':item['width']/sx,'height':item['height']/sy} for item in accurate]
+                    for found in accurate:
+                        if not is_profanity(found.get('text','')) or found.get('confidence',0)<.60:continue
+                        for glyph in found.get('glyphs',[]):
+                            for key in ('left','right'):glyph[key]/=sx
+                            for key in ('top','bottom'):glyph[key]/=sy
+                        found.update(x=found['x']/sx*scale+pad,y=found['y']/sy*scale+pad,
+                                     width=found['width']/sx*scale,height=found['height']/sy*scale)
+                        duplicate=[word for word in tess+refined if is_profanity(word.get('text','')) and overlaps(found,word)]
+                        if duplicate:
+                            if not known(found) or any(known(word) or found['width']<word['width']*.75 for word in duplicate):continue
+                            for collection in (tess,refined):
+                                collection[:]=[word for word in collection if word not in duplicate]
+                        elif any(known(word) and not is_profanity(word.get('text','')) and word.get('confidence',0)>.85 and overlaps(found,word) for word in tess):
+                            continue
+                        if collect_rewrite:found['_context_words']=context_words
+                        refined.append(found)
+            except (OSError,ValueError,TypeError,RuntimeError,ImportError,subprocess.SubprocessError):
+                # The fast local route remains available if the optional
+                # model cannot be used; it already completed above.
+                pass
         strong=tess+refined
         words = strong + [word for word in easy if not (is_profanity(word.get('text','')) and
                     any(is_profanity(other.get('text','')) and overlaps(word,other) for other in strong))]
@@ -904,10 +1028,20 @@ def censor_image(source: str | Path, destination: str | Path, ocr=None, *, cloud
                     'colour_variant': original_word.get('_colour_variant')}
                 rewrite_candidates.append(_refine_edge_rewrite_candidate(context_source,rewrite_candidate))
     if ocr is None:
+        clean_boxes=[]
+        try:
+            morph=_rewrite_context_dictionary()
+            for word in tess:
+                text=str(word.get('text','')).strip('.,!?…:;«»"')
+                if not re.fullmatch(r'[А-Яа-яЁё]{4,30}',text) or is_profanity(text) or not morph.word_is_known(text.casefold()):continue
+                x,y=(word['x']-pad)/scale,(word['y']-pad)/scale
+                clean_boxes.append((x,y,x+word['width']/scale,y+word['height']/scale))
+        except (RuntimeError,ImportError,OSError):
+            pass
         if collect_rewrite:
-            matches.extend(_rotated_text_fallback(original, rewrite_candidates))
+            matches.extend(_rotated_text_fallback(original, rewrite_candidates,clean_boxes=clean_boxes))
         else:
-            matches.extend(_rotated_text_fallback(original))
+            matches.extend(_rotated_text_fallback(original,clean_boxes=clean_boxes))
     if destination.suffix.lower() == '.webp':
         original.save(destination, format='WEBP', lossless=True)
     else:

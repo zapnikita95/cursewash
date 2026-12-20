@@ -640,6 +640,10 @@ def _contextual_fallback(source,token,start,morph):
  if word=='еб' and bare:return 'блин'
  if word=='ебись':return 'разбирайся'
  if word=='сукин':return 'поганый'
+ # An exclamatory infinitive followed by a nominative personal pronoun
+ # expresses surprise or emphasis. Object pronouns keep the literal reading.
+ if word=='ебать' and not before and after in {'я','ты','он','она','оно','мы','вы','они'}:
+  return 'ого'
  if bare:
   # Isolated exclamatory captions use ordinary Russian reactions.
   if re.fullmatch(r'п[ие]зд(?:а|ец)',word):return 'капец'
