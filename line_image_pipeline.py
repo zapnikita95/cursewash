@@ -13,10 +13,11 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from line_ocr import recognize_lines, recognize_crop, normalize_profanity, LineOCRError, _known_word, _morphology
-from line_semantic import plan_edits, apply_line_edits
+from line_semantic import plan_edits, apply_line_edits, mark_cross_line_idioms
 from line_style import LinePlane, infer_style, render_span, expand_line_for_text, proportional_fallback_style
 from russian_profanity import is_profanity
 from image_censor import blur_detected, tesseract_ocr
+from obscene_text import mark_obscene_lines, phrase_edits
 
 
 def _key(text):
@@ -55,6 +56,34 @@ def _additional_line(item, image, engine):
     return line,word
 
 
+def _terminal_residual(plane, pixels, style, evidence, side):
+    """Check actual surviving source ink outside the new terminal glyph."""
+    import cv2
+    letters=[(char,box) for char,box in plane.char_boxes if char['text'].isalnum()]
+    if not letters:return False
+    char,(l,t,r,b)=letters[0 if side=='left' else -1]
+    if char.get('confidence',0)<.88:return False
+    nl,nt,nr,nb=evidence['plane_new_ink']
+    _,ot,_,ob=evidence['plane_source_ink']
+    gap=max(1,style['stroke']+1)
+    l=max(0,l-3);r=min(plane.width,r+3)
+    if side=='left':r=min(r,nl-gap)
+    else:l=max(l,nr+gap)
+    t=max(0,t,ot-2);b=min(plane.height,b,ob+2)
+    if r-l<4 or b-t<4:return False
+    before=plane.original[t:b,l:r]
+    after=pixels[t:b,l:r]
+    fill=np.asarray(style['fill'],dtype=np.float32)
+    original=before[:,:,:3].astype(np.float32)
+    current=after[:,:,:3].astype(np.float32)
+    surviving=(np.linalg.norm(original-fill,axis=2)<55)&(np.linalg.norm(current-original,axis=2)<20)&(
+        before[:,:,3]>100)&(after[:,:,3]>100)&plane.valid[t:b,l:r]
+    _,_,stats,_=cv2.connectedComponentsWithStats(surviving.astype(np.uint8),8)
+    height=max(1,nb-nt)
+    return any(cw>=4 and ch>=max(4,height*.45) and area>=max(10,height**2*.035)
+               for _,_,cw,ch,area in stats[1:])
+
+
 def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
     crop=Image.fromarray(plane.warp(np.asarray(proposed.convert('RGBA'))))
     expected=_key(plan['expected'])
@@ -65,13 +94,21 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
     source_has_noise=any(not str(w['text']).isalpha() for w in plane.line['words']
                          if not any(w['start']<edit['end'] and w['end']>edit['start'] for edit in plan['edits']))
     reads=[]
+    terminal_conflicts={'left':set(),'right':set()}
+    source_key=_key(plane.line['text'])
     clean_ocr_corrected=any(key not in expected for key in preserved)
     preserved=[key for key in preserved if key in expected]
     def accepted(text,confidence,engine):
         read=_key(text)
-        bad=_contains_profanity(text)
+        bad=_contains_profanity(text) or bool(phrase_edits(text))
         ratio=SequenceMatcher(None,expected,read).ratio()
         reads.append({'text':text,'confidence':confidence,'similarity':round(ratio,3),'profane':bad,'engine':engine})
+        if style is not None and evidence is not None and source_key and confidence>=.82:
+            side='left' if read==source_key[0]+expected else 'right' if read==expected+source_key[-1] else None
+            if side and _terminal_residual(plane,np.asarray(crop),style,evidence,side):
+                terminal_conflicts[side].add(engine)
+                reads[-1]['source_terminal_residual']=side
+                return False
         close=(read==expected or (plane.line['uncertain'] and not clean_ocr_corrected and (preserved or source_has_noise) and ratio>=.92
                and abs(len(read)-len(expected))<=max(1,len(expected)*.035)))
         return (not bad and all(key in read for key in replacement_keys+preserved)
@@ -90,6 +127,10 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
         if accepted(text,confidence,'tesseract'):return True,reads
     except (RuntimeError,OSError,SubprocessError):
         pass
+    # A tight crop by construction excludes ink beyond its new text bounds.
+    # Do not let it override independent matching OCR and visible old pixels.
+    if any(len(engines)>=2 for engines in terminal_conflicts.values()):
+        return False,reads
     # A full reconstructed caption can be tiny or heavily outlined. Read its
     # actual fill mask as an independent full-row check; never approve just
     # the replacement substring. A confidently read source obscenity still
@@ -339,7 +380,7 @@ def _blur(current,line,word,neighbours=()):
             local={'text':word.get('normalized') or word['text'],'x':l,'y':t,
                    'width':r-l,'height':b-t,'glyphs':glyphs}
             patch=Image.fromarray(plane.original.copy())
-            match=blur_detected(patch,local)
+            match=blur_detected(patch,local,force_full=True) if word.get('obscene_phrase') else blur_detected(patch,local)
             if match:
                 mask=np.zeros((plane.height,plane.width),np.uint8)
                 for x1,y1,x2,y2 in match['boxes']:mask[y1:y2,x1:x2]=255
@@ -355,7 +396,7 @@ def _blur(current,line,word,neighbours=()):
             for c in line.get('chars',[]) if c.get('box') and word['start']<=c['start'] and c['end']<=word['end']]
     normalized=word.get('normalized') or word['text']
     candidate={'text':normalized,'x':l,'y':t,'width':r-l,'height':b-t,'glyphs':glyphs}
-    return blur_detected(current,candidate)
+    return blur_detected(current,candidate,force_full=True) if word.get('obscene_phrase') else blur_detected(current,candidate)
 
 
 def _save(image,destination):
@@ -502,6 +543,9 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
     except LineOCRError as exc:
         emit({'stage':'line_ocr','outcome':'legacy_fallback','reason':type(exc).__name__})
         return None
+    lines.sort(key=lambda line:(line['box'][1],line['box'][0]))
+    mark_obscene_lines(lines)
+    mark_cross_line_idioms(lines)
     targets=[(line,word) for line in lines for word in line['words'] if word['profane']]
     emit({'stage':'line_ocr','outcome':'complete','lines':len(lines),'detected':len(targets),
           'uncertain':sum(bool(line['uncertain']) for line in lines)})

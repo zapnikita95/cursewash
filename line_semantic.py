@@ -52,7 +52,100 @@ _EMBEDDED_IDIOMS=(
     (re.compile(r'(?<!\w)в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]б(?:ать|ись)(?!\w)',re.I),'ё-моё'),
     (re.compile(r'(?<!\w)[её]бать\s+копать(?!\w)',re.I),'вот это да'),
     (re.compile(r'(?<!\w)(?:высший|высочайший)\s+п[ие]здец(?!\w)',re.I),'полный кошмар'),
+    (re.compile(r'(?<!\w)(?:в\s+)?смысле\s+наху[йи](?!\w)',re.I),'в смысле вообще'),
 )
+
+_CROSS_MOUTH_LEFT=re.compile(r'(?<!\w)в\s+рот(?:\s+(?:его|её|ее|их|тебя|меня))?\s*$',re.I)
+_CROSS_MOUTH_RIGHT=re.compile(r'^\s*[её]б(?:ать|ись)(?!\w)(?=[!?….,\s]*$)',re.I)
+_CONTACT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s+об\s+хуй(?!\w)',re.I)
+_CONTACT_LEFT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s*$',re.I)
+_CONTACT_RIGHT=re.compile(r'^\s*об\s+(?P<contact>хуй)(?!\w)',re.I)
+_DEGREE_LEFT=re.compile(r'(?<!\w)(?:высший|высочайший)\s*$',re.I)
+_DEGREE_RIGHT=re.compile(r'^\s*п[ие]здец(?!\w)',re.I)
+_SPEECH_SIMILE=re.compile(
+    r'(?<!\w)(?P<verb>ору|ор[её](?:шь|т|м|те)|орут|орал[аио]?|кричу|кричишь|кричит|кричим|кричите|кричат|кричал[аио]?)'
+    r'\s*как\s*(?P<epithet>[а-яё]+)(?!\w)',re.I)
+
+
+def _contact_first(form,prefix):
+    # A repeated bodily contact is deliberately softened to a nonsexual
+    # repeated body part, preserving instrumental or nominal construction.
+    if form.casefold().replace('ё','е')=='хуем' or re.search(
+            r'\b(?:могу|можешь|может|можем|можете|могут)\s*(?:(?:только|тока|лишь|просто)\s*)?$',prefix,re.I):
+        return 'лбом'
+    return 'лоб'
+
+
+def _adjacent_rows(left,right,*,degree=False):
+    a,b=left.get('box'),right.get('box')
+    if not a or not b or right.get('uncertain',False) or right.get('confidence',1)<.78:
+        return False
+    if left.get('uncertain',False) or left.get('confidence',1)<.78:
+        # A low-confidence standalone adjective can still be established by
+        # the exact lexical pair with a confident adjacent noun. No unknown
+        # neighbouring source words are ever included under this exception.
+        words=left.get('words',[])
+        if (not degree or left.get('confidence',0)<.65 or len(words)!=1 or
+                not words[0].get('geometry_complete') or not _DEGREE_LEFT.fullmatch(left['text'])):
+            return False
+    h1,h2=a[3]-a[1],b[3]-b[1]
+    w1,w2=a[2]-a[0],b[2]-b[0]
+    if min(h1,h2,w1,w2)<=0:return False
+    gap=b[1]-a[3]
+    overlap=max(0,min(a[2],b[2])-max(a[0],b[0]))
+    return (.5<=h1/h2<=2 and -.35*min(h1,h2)<=gap<=1.2*max(h1,h2)
+            and overlap>=.5*min(w1,w2))
+
+
+def _span_words(line,start,end):
+    words=[word for word in line['words'] if word['end']>start and word['start']<end]
+    if (not words or any(word['start']<start or word['end']>end or word.get('obscene_phrase')
+                         or word.get('geometry_complete') is False for word in words)):
+        return None
+    return words
+
+
+def mark_cross_line_idioms(lines):
+    """Mark coordinated intervals in adjacent, reliably read caption rows.
+
+    Call before image target enumeration, so a non-profane fragment of the
+    same speech act is not left committed while only the vulgar verb changes.
+    An existing obscene-phrase span wins; unrelated rows are never joined.
+    """
+    for left,right in zip(lines,lines[1:]):
+        degree=bool(_DEGREE_LEFT.search(left['text']) and _DEGREE_RIGHT.match(right['text']))
+        if not _adjacent_rows(left,right,degree=degree):continue
+        first=_CROSS_MOUTH_LEFT.search(left['text'])
+        second=_CROSS_MOUTH_RIGHT.match(right['text'])
+        if first and second:
+            prefix=left['text'][:first.start()].rstrip()
+            replacements=('—','ё-моё') if prefix and prefix[-1].isalnum() else ('да что ж','такое')
+            basis='contextual_cross_line_idiom'
+            specs=((left,first.start(),first.end(),replacements[0]),
+                   (right,second.start(),second.end(),replacements[1]))
+        else:
+            first=_DEGREE_LEFT.search(left['text'])
+            second=_DEGREE_RIGHT.match(right['text'])
+            if first and second:
+                # The existing full idiom has fixed adjective agreement.
+                # Keep the same wording when the OCR separates the words.
+                basis='contextual_cross_line_idiom'
+                specs=((left,first.start(),first.end(),'полный'),(right,second.start(),second.end(),'кошмар'))
+            else:
+                first=_CONTACT_LEFT.search(left['text'])
+                second=_CONTACT_RIGHT.match(right['text'])
+                if not first or not second:continue
+                basis='contextual_contact_euphemism'
+                specs=((left,first.start('first'),first.end('first'),_contact_first(first.group('first'),left['text'][:first.start()])),
+                       (right,second.start('contact'),second.end('contact'),'лоб'))
+        selected=[_span_words(row,start,end) for row,start,end,_ in specs]
+        if any(words is None for words in selected) or not any(word.get('profane') for words in selected for word in words):
+            continue
+        for (_,start,end,replacement),words in zip(specs,selected):
+            for word in words:
+                word['profane']=True
+                word['obscene_phrase']={'start':start,'end':end,'replacement':replacement,'basis':basis}
+    return lines
 
 
 def _canonical_text(line):
@@ -233,6 +326,7 @@ def apply_line_edits(line, edits):
 def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic=None,
                allow_model=True):
     """Plan all edits and the exact expected text for every line of an image."""
+    mark_cross_line_idioms(lines)
     prepared = [_canonical_text(line) for line in lines]
     canonical_lines = [item[0] for item in prepared]
     # Keep meaningful caption lines, including a comparison or predicate far
@@ -285,18 +379,33 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
     for i, (canonical, targets) in enumerate(prepared):
         if not targets:
             continue
-        group = _whole_exclamation(canonical, lines[i]['text'])
+        covered=set()
+        original=lines[i]['text']
+        # A sexual request can span several individually ordinary words.
+        # The OCR stage marks the exact source interval and the shared
+        # renderer replaces the whole utterance while preserving its context.
+        for target in targets:
+            phrase=target['word'].get('obscene_phrase')
+            if not phrase or target['start'] in covered:
+                continue
+            start,end=phrase['start'],phrase['end']
+            matching=[item for item in targets if start<=item['start'] and item['end']<=end]
+            if not matching:
+                continue
+            output[i]['edits'].append({'start':start,'end':end,
+                'replacement':_case_like(phrase['replacement'],original[start:end]),
+                'basis':phrase.get('basis','contextual_obscene_phrase'),'targets':[item['word'] for item in matching]})
+            covered.update(item['start'] for item in matching)
+        group = _whole_exclamation(canonical, original) if not covered else None
         if group:
             output[i]['edits'].append({'start': 0, 'end': len(lines[i]['text']),
                 'replacement': group, 'basis': 'contextual_idiom',
                 'targets': [target['word'] for target in targets]})
             continue
-        covered=set()
-        original=lines[i]['text']
         # A greeting and an addressed noun form a vocative utterance, not
         # adjective agreement. Restore the conventional comma before a
         # grammatical noun alternative.
-        if len(targets)==1:
+        if len(targets)==1 and not covered:
             target=targets[0];offset=target['canonical_start'];before=canonical[:offset]
             if re.fullmatch(r'\s*(?:здаро(?:ва|во)|дарова|здоров(?:а|о)|привет|приветствую|здравствуйте|салют|добрый день|доброе утро)\s*[,!]?',before.strip(),re.I):
                 noun=_noun_intent(target['canonical'],'',canonical[offset+len(target['canonical']):],_morph())
@@ -307,6 +416,30 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                         phrase=greeting+_case_like(replacement,target['canonical'])+canonical[offset+len(target['canonical']):]
                         output[i]['edits'].append({'start':0,'end':len(original),'replacement':_case_like(phrase,original),'basis':'contextual_vocative','targets':[target['word']]})
                         continue
+        for match in _CONTACT.finditer(original):
+            matched=[target for target in targets if match.start()<=target['start'] and target['end']<=match.end()]
+            if len(matched)!=2 or any(target['start'] in covered for target in matched):continue
+            replacement=_contact_first(match.group('first'),original[:match.start()])+' об лоб'
+            output[i]['edits'].append({'start':match.start(),'end':match.end(),
+                'replacement':_case_like(replacement,match.group()),'basis':'contextual_contact_euphemism',
+                'targets':[target['word'] for target in matched]})
+            covered.update(target['start'] for target in matched)
+        for match in _SPEECH_SIMILE.finditer(original):
+            # A crude nominal comparison after a verb of shouting conveys
+            # intensity, not an insult directed at somebody. The spelling
+            # of OCR whitespace is immaterial, but only a complete detected
+            # profane nominal/adjectival comparison may be rewritten.
+            epithet=match.group('epithet')
+            if not profanity_spans(epithet) or not any(p.tag.POS in {'NOUN','ADJF','ADJS'} for p in _morph().parse(epithet)):
+                continue
+            matched=[target for target in targets if match.start()<=target['start'] and target['end']<=match.end()]
+            if (len(matched)!=1 or matched[0]['start'] in covered or matched[0]['end']!=match.end() or
+                    not matched[0]['start']<=match.start('epithet')<matched[0]['end']):continue
+            replacement=match.group('verb')+' во весь голос'
+            output[i]['edits'].append({'start':match.start(),'end':match.end(),
+                'replacement':_case_like(replacement,match.group()),'basis':'contextual_intensity_simile',
+                'targets':[matched[0]['word']]})
+            covered.add(matched[0]['start'])
         for pattern,replacement in _EMBEDDED_IDIOMS:
             for match in pattern.finditer(original):
                 matched=[target for target in targets if match.start()<=target['start'] and target['end']<=match.end()]

@@ -142,9 +142,17 @@ def _obscure_patch(patch: Image.Image, letter_width: float, *, short: bool = Fal
     return small.resize(patch.size,Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=radius))
 
 
-def blur_detected(image: Image.Image, word: dict):
+def blur_detected(image: Image.Image, word: dict, *, force_full=False):
     """Blur middle glyphs of each OCR word, preserving outer glyphs where possible."""
     text=str(word.get('text',''))
+    if force_full:
+        x,y,w,h=(float(word[k]) for k in ('x','y','width','height'))
+        box=[max(0,math.floor(x)),max(0,math.floor(y)-2),
+             min(image.width,math.ceil(x+w)),min(image.height,math.ceil(y+h)+2)]
+        if box[0]>=box[2] or box[1]>=box[3]:return None
+        patch=image.crop(tuple(box))
+        image.paste(_obscure_patch(patch,w/max(1,len(text))),tuple(box[:2]))
+        return {'text':text,'box':box,'boxes':[box]}
     spans=profanity_spans(text)
     if not spans:return None
     x,y,w,h=(float(word[k]) for k in ('x','y','width','height'))

@@ -20,6 +20,8 @@ class GuardedModelTests(unittest.TestCase):
    ('хули ты так сделал?','хули','что','зачем'),
    ('хуля ты смеёшься?','хуля','запутаюсь','зачем'),
    ('нахуй ты пришёл?','нахуй','прочь','зачем'),
+   ('смысле нахуй','нахуй','прочь','вообще'),
+   ('Что нахуй ты делаешь?','нахуй','к чёрту','вообще'),
    ('мне пох на них','пох','офигею','плевать'),
    ('мне похую','похую','офигею','всё равно'),
    ('мне похуям','похуям','по чертям','всё равно'),
@@ -241,6 +243,21 @@ class PraiseAndMergedPhraseTests(unittest.TestCase):
 
 
 class DeclensionRecoveryTests(unittest.TestCase):
+ def test_dative_indifference_with_poebat(self):
+  for source,expected in [('лично мне поебать','всё равно'),('нам поебать на это','плевать')]:
+   with self.subTest(source=source):
+    result=guarded_model_replacement(source,'поебать',proposer=self._blocked,allow_fallback=True)
+    self.assertEqual(result['replacement'],expected)
+ def test_interjection_between_inanimate_object_and_destination(self):
+  for source in ('пива блядь в горшок мне','воды блядь в чайник',
+                 'чашку блядь на стол','денег блядь на еду'):
+   with self.subTest(source=source):
+    result=guarded_model_replacement(source,'блядь',proposer=self._blocked,allow_fallback=True)
+    self.assertEqual(result['replacement'],'блин')
+  for source in ('эта блядь в комнате','пьяная блядь на улице'):
+   with self.subTest(source=source):
+    result=guarded_model_replacement(source,'блядь',proposer=self._blocked,allow_fallback=True)
+    self.assertEqual(result['replacement'],'гадина')
  def _blocked(self,*a,**kw):
   return {'status':'hold','reasons':['model_unavailable']}
  def test_noun_family_avoids_false_word_split_and_inflects(self):

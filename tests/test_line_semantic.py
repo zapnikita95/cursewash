@@ -60,6 +60,105 @@ class LineSemanticTests(unittest.TestCase):
                 self.assertEqual(len(result['edits']),1)
                 self.assertEqual(result['edits'][0]['basis'],'contextual_idiom')
 
+    def test_postposed_question_emphasis_is_not_directional(self):
+        for original,expected in (
+                ('смысле нахуй','в смысле вообще'),
+                ('В смысле нахуй?','В смысле вообще?'),
+                ('Что нахуй ты делаешь?','Что вообще ты делаешь?'),
+                ('Зачем нахуй ты пришёл?','Зачем вообще ты пришёл?'),
+                ('Пошёл нахуй','Пошёл прочь')):
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+
+    def test_cross_line_exclamation_marks_both_intervals_but_keeps_caption_prefix(self):
+        from line_semantic import mark_cross_line_idioms
+        for originals,expected in ((('ПОЯВИЛСЯ В РОТ','ЕБИСЬ!'),('ПОЯВИЛСЯ —','Ё-МОЁ!')),
+                                   (('В РОТ','ЕБАТЬ!'),('ДА ЧТО Ж','ТАКОЕ!')),
+                                   (('Ох, случилось в рот','ебись!'),('Ох, случилось —','ё-моё!'))):
+            with self.subTest(originals=originals):
+                lines=[line(value) for value in originals]
+                lines[0]['box']=[0,0,180,30];lines[1]['box']=[40,34,140,64]
+                mark_cross_line_idioms(lines)
+                self.assertTrue(any(word['profane'] for word in lines[0]['words']))
+                if originals[0].startswith('ПОЯВИЛСЯ'):
+                    self.assertFalse(lines[0]['words'][0]['profane'])
+                plans=plan_edits(lines,allow_model=False)
+                self.assertEqual([r['expected'] for r in plans],list(expected))
+                self.assertEqual([r['edits'][0]['basis'] for r in plans],['contextual_cross_line_idiom']*2)
+                self.assertTrue(all(not r['unresolved'] for r in plans))
+
+    def test_cross_line_exclamation_requires_geometrically_adjacent_rows(self):
+        from line_semantic import mark_cross_line_idioms
+        lines=[line('В рот'),line('Ебись!')]
+        lines[0]['box']=[0,0,100,30];lines[1]['box']=[0,200,100,230]
+        mark_cross_line_idioms(lines)
+        self.assertTrue(all(not word['profane'] for word in lines[0]['words']))
+        self.assertFalse(any('obscene_phrase' in word for row in lines for word in row['words']))
+        lines[1]=line('Ебись с ним!')
+        lines[1]['box']=[0,34,100,64]
+        mark_cross_line_idioms(lines)
+        self.assertFalse(any('obscene_phrase' in word for row in lines for word in row['words']))
+
+    def test_degree_idiom_preserves_the_complete_expression_across_rows(self):
+        for originals,expected in ((('ВЫСШИЙ','ПИЗДЕЦ!'),('ПОЛНЫЙ','КОШМАР!')),
+                                   (('Это высочайший','пиздец.'),('Это полный','кошмар.'))):
+            with self.subTest(originals=originals):
+                lines=[line(value) for value in originals]
+                lines[0]['box']=[0,0,180,30];lines[1]['box']=[20,36,160,66]
+                plans=plan_edits(lines,allow_model=False)
+                self.assertEqual([r['expected'] for r in plans],list(expected))
+                self.assertEqual([r['edits'][0]['basis'] for r in plans],['contextual_cross_line_idiom']*2)
+                self.assertTrue(all(not r['unresolved'] for r in plans))
+        same=plan_edits([line('ВЫСШИЙ ПИЗДЕЦ!')],allow_model=False)[0]
+        self.assertEqual(same['expected'],'ПОЛНЫЙ КОШМАР!')
+        # A standalone, geometrically complete degree adjective can be
+        # corroborated by the confident next noun even if OCR is uncertain.
+        rows=[line('ВЫСШИЙ'),line('ПИЗДЕЦ!')]
+        rows[0].update(box=[0,0,180,30],confidence=.67,uncertain=True)
+        rows[0]['words'][0]['geometry_complete']=True
+        rows[1].update(box=[0,36,180,66],confidence=.92,uncertain=False)
+        self.assertEqual([r['expected'] for r in plan_edits(rows,allow_model=False)],['ПОЛНЫЙ','КОШМАР!'])
+        rows=[line('Это высший'),line('ПИЗДЕЦ!')]
+        rows[0].update(box=[0,0,180,30],confidence=.67,uncertain=True)
+        for word in rows[0]['words']:word['geometry_complete']=True
+        rows[1].update(box=[0,36,180,66],confidence=.92,uncertain=False)
+        self.assertEqual(plan_edits(rows,allow_model=False)[0]['expected'],'Это высший')
+
+    def test_shouting_simile_is_intensity_and_keeps_original_verb(self):
+        for original,expected in (('ОРУКАКСУЧКА','ОРУ ВО ВЕСЬ ГОЛОС'),
+                                  ('Я кричу как сука!','Я кричу во весь голос!'),
+                                  ('Он орал как сучка всю ночь','Он орал во весь голос всю ночь'),
+                                  ('КРИЧИМ КАК СУКИ!','КРИЧИМ ВО ВЕСЬ ГОЛОС!')):
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertEqual(result['edits'][0]['basis'],'contextual_intensity_simile')
+                self.assertFalse(result['unresolved'])
+        # Also exercise a real CTC split, preserving immutable source offsets.
+        source={'text':'ОРУКАКСУЧКА','words':[{'text':'ОРУ','start':0,'end':3,'profane':False},
+                {'text':'КАК','start':3,'end':6,'profane':False},
+                {'text':'СУЧКА','start':6,'end':11,'profane':True}]}
+        self.assertEqual(plan_edits([source],allow_model=False)[0]['expected'],'ОРУ ВО ВЕСЬ ГОЛОС')
+        result=plan_edits([line('Кричу как чайка')],allow_model=False)[0]
+        self.assertEqual(result['expected'],'Кричу как чайка')
+        self.assertFalse(result['edits'])
+
+    def test_repeated_body_part_contact_keeps_parallel_structure_and_case(self):
+        for original,expected in (('Хуй об хуй','Лоб об лоб'),('Я могу только хуй об хуй','Я могу только лбом об лоб'),
+                                  ('Хуем об хуй','Лбом об лоб')):
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+                self.assertEqual(result['edits'][0]['basis'],'contextual_contact_euphemism')
+        lines=[line('Я могу тока хуй'),line('об хуй')]
+        lines[0]['box']=[0,0,180,30];lines[1]['box']=[40,34,140,64]
+        plans=plan_edits(lines,allow_model=False)
+        self.assertEqual([r['expected'] for r in plans],['Я могу тока лбом','об лоб'])
+        self.assertTrue(all(not r['unresolved'] for r in plans))
+
     def test_terminal_marker_preserves_slang_even_in_merged_ocr(self):
         for original in ('я флексер блять','я флексер блядь','яфлексерблять',
                          'я флексерблять','я стримерблять'):

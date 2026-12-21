@@ -1567,6 +1567,51 @@ def _scaled_outline_width(stroke, fit_scale):
     return max(1, rounded)
 
 
+def _recover_terminal_ink(core, direct, source, boxes):
+    """Restore a missed terminal glyph only with independent cell/ink evidence.
+
+    A style mask may omit an otherwise correctly read last letter: a few
+    neighbouring pixels can falsely satisfy the per-cell coverage check.
+    Require a complete same-colour component in a confident terminal cell,
+    comparable height, and a quiet opaque backdrop around that component.
+    """
+    if len(boxes)<4 or source[:,:,3].min()<245:
+        return core,0
+    data=tight(core)
+    if data is None:return core,0
+    _,(left,top,right,bottom)=data
+    if bottom-top<8:return core,0
+    _,labels,stats,_=cv2.connectedComponentsWithStats(direct.astype(np.uint8),8)
+    healthy=[ch for index,(x,y,cw,ch,area) in enumerate(stats[1:],1)
+             if area>=12 and np.count_nonzero((labels==index)[y:y+ch,x:x+cw] & (core[y:y+ch,x:x+cw]>0))>=area*.55
+             and ch>=5]
+    if len(healthy)<3:return core,0
+    typical=float(np.median(healthy))
+    recovered=core.copy()
+    changed=0
+    for terminal,side in ((boxes[0],'left'),(boxes[-1],'right')):
+        a,u,c,v=terminal
+        for index,(x,y,cw,ch,area) in enumerate(stats[1:],1):
+            component=labels==index
+            if (area<max(10,typical**2*.06) or not .58*typical<=ch<=1.55*typical or
+                    cw>1.45*max(1,c-a) or y<top-typical*.3 or y+ch>bottom+typical*.3):continue
+            if side=='left' and x+cw>left+typical*.25:continue
+            if side=='right' and x<right-typical*.25:continue
+            if np.count_nonzero(component&(core>0))>area*.30:continue
+            allowed=component[max(0,u-2):min(core.shape[0],v+2),max(0,a-3):min(core.shape[1],c+3)]
+            if np.count_nonzero(allowed)<area*.86:continue
+            binary=component.astype(np.uint8)
+            # The immediate antialias fringe belongs to the ink, not to
+            # backdrop texture. Estimate smoothness just beyond that fringe.
+            ring=(cv2.dilate(binary,np.ones((9,9),np.uint8))>0)&~(
+                cv2.dilate(binary,np.ones((3,3),np.uint8))>0)&~direct&~(core>0)
+            samples=source[:,:,:3][ring].astype(np.float32)
+            if len(samples)<20 or float(np.mean(samples.std(axis=0)))>22:continue
+            recovered[component]=255
+            changed+=1
+    return recovered,changed
+
+
 def render_span(plane, current, style, start, end, replacement):
     box=plane.span(start,end)
     if box is None or not replacement.strip():
@@ -1616,6 +1661,11 @@ def render_span(plane, current, style, start, end, replacement):
     reliable_text=not plane.line.get('uncertain',False) and all(
         str(w.get('normalized',w['text'])).casefold().replace('ё','е')==w['text'].casefold().replace('ё','е')
         for w in plane.line['words'] if w['start']<end and w['end']>start)
+    terminal_recovered=0
+    if whole_row and reliable_text and len(alphabet_boxes)>=4:
+        confidence=[char.get('confidence',0.) for char,_ in plane.char_boxes if char['text'].isalpha()]
+        if confidence and min(confidence[0],confidence[-1])>=.88:
+            core,terminal_recovered=_recover_terminal_ink(core,direct,source,alphabet_boxes)
     if plane.alpha_labels is not None and reliable_text:
         support=_source_glyph_support(plane,style,start,end)
         if support is not None:
@@ -1927,6 +1977,7 @@ def render_span(plane, current, style, start, end, replacement):
     nl,nt,nr,nb=new_coords
     evidence['plane_new_ink']=[int(l+nl),int(t+nt),int(l+nr),int(t+nb)]
     evidence['plane_source_ink']=[int(l+lx),int(t+ly),int(l+rx),int(t+by)]
+    if terminal_recovered:evidence['terminal_ink_recovered']=terminal_recovered
     evidence['height_ratio']=round((nb-nt)/max(1,old_h),3)
     evidence['height_fit_scale']=round(fit_scale,3)
     evidence['render_layout']='height_first' if height_first else 'proportional_fallback' if whole_row else 'span'

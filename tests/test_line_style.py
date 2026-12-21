@@ -35,6 +35,60 @@ def caption():
 
 
 class LineStyleTests(unittest.TestCase):
+    def test_terminal_ink_recovery_requires_cell_and_backdrop_evidence(self):
+        from line_style import _recover_terminal_ink
+        core=np.zeros((60,180),np.uint8)
+        direct=np.zeros_like(core,dtype=bool)
+        boxes=[]
+        for i in range(5):
+            x=8+i*26
+            boxes.append((x-2,5,x+18,55))
+            direct[18:44,x:x+15]=True
+            if i<4:core[18:44,x:x+15]=255
+        # A nearby same-colour object is outside the actual terminal cell.
+        direct[18:44,153:164]=True
+        source=np.full((60,180,4),255,np.uint8)
+        source[:,:,:3]=[166,137,119]
+        source[:,:,:3][direct]=0
+        result,count=_recover_terminal_ink(core,direct,source,boxes)
+        self.assertEqual(count,1)
+        self.assertTrue(result[18:44,112:127].all())
+        self.assertFalse(result[18:44,153:164].any())
+        textured=source.copy()
+        rng=np.random.default_rng(42)
+        textured[:,:,:3][~direct]=rng.integers(30,230,size=(np.count_nonzero(~direct),3),dtype=np.uint8)
+        result,count=_recover_terminal_ink(core,direct,textured,boxes)
+        self.assertEqual(count,0)
+        self.assertTrue(np.array_equal(result,core))
+
+    def test_crop_only_exact_read_cannot_hide_actual_extra_terminal_ink(self):
+        from types import SimpleNamespace
+        from line_image_pipeline import _verify_line
+        original=np.full((52,145,4),255,np.uint8)
+        original[15:38,118:132,:3]=0
+        proposed=original.copy()
+        proposed[15:38,12:101,:3]=0
+        text='Трахни меня'
+        plane=SimpleNamespace(line={'text':text,'words':[{'text':text,'start':0,'end':len(text)}], 'uncertain':False},
+                              char_boxes=[({'text':'Т','confidence':.99},(10,8,24,44)),
+                                          ({'text':'я','confidence':.99},(115,8,134,44))],
+                              original=original, height=52, width=145, valid=np.ones((52,145),bool),
+                              warp=lambda x:x)
+        style={'fill':(0,0,0),'stroke':0}
+        evidence={'plane_new_ink':[12,15,101,38],'plane_source_ink':[10,15,132,38]}
+        plan={'expected':'Обними меня','edits':[{'start':0,'end':len(text),'replacement':'Обними меня'}]}
+        with patch('line_image_pipeline.recognize_crop',side_effect=[('обними меняя',.95),('обними меняя',.94),('обними меня',.96)]) as recognize,\
+             patch('line_image_pipeline.tesseract_ocr',return_value=[{'text':'обними меняя','confidence':.95}]):
+            ok,reads=_verify_line(plane,Image.fromarray(proposed),plan,style=style,evidence=evidence)
+            self.assertFalse(ok)
+            self.assertEqual(recognize.call_count,2)
+            self.assertEqual(reads[0]['source_terminal_residual'],'right')
+        proposed[15:38,118:132,:3]=255
+        with patch('line_image_pipeline.recognize_crop',side_effect=[('обними меняя',.95),('обними меняя',.94),('обними меня',.96)]),\
+             patch('line_image_pipeline.tesseract_ocr',return_value=[{'text':'обними меняя','confidence':.95}]):
+            ok,_=_verify_line(plane,Image.fromarray(proposed),plan,style=style,evidence=evidence)
+            self.assertTrue(ok)
+
     def test_specialized_weight_matches_visible_strokes_after_fitting(self):
         from line_style import _ink_profile, _match_specialized_weight
 

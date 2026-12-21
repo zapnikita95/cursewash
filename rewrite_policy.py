@@ -691,6 +691,14 @@ def _is_blya_interjection(word,prefix,suffix,morph):
  if not left and not right:return True
  if re.search(r'[,!?…]\s*$',prefix) or suffix.lstrip().startswith((',', '!', '?')):return True
  if (left and left[-1] in {'чё','че','что','ну','да','блядь'}) or (right and right[0]=='блядь'):return True
+ # In requests for an inanimate object followed by a destination or purpose,
+ # an intervening marker is a discourse filler: воды ... в чайник.
+ # An animate noun or an adjective modifying a person does not establish this.
+ if left and len(right)>=2 and right[0] in {'в','во','на','к','ко','по','за','из','для','под','перед','с','со','у'}:
+  readings=morph.parse(left[-1])
+  if readings:
+   tag=readings[0].tag
+   if tag.POS=='NOUN' and tag.animacy=='inan' and tag.case in {'gent','gen2','accs'}:return True
  # A completed nominal predicate followed by the marker is common in
  # colloquial captions, including dictionary-unknown slang such as флексер.
  if not right and len(left)>=2 and left[-2] in {'я','мы','ты','вы','он','она','оно','они'}:
@@ -708,11 +716,23 @@ _OBJECT_QUESTION_VERBS={'делать','сделать','хотеть','захо
                        'брать','взять','покупать','купить','искать','найти','выбрать','выбирать'}
 
 
+def _indifference_intent(word,prefix,suffix):
+ if _INDIFFERENCE_FORMS.fullmatch(word):return True
+ if word!='поебать':return False
+ left=re.findall(r'[а-яё]+',prefix.casefold())
+ right=re.findall(r'[а-яё]+',suffix.casefold())
+ return bool(left and left[-1] in {'мне','тебе','ему','ей','нам','вам','им'} and (not right or right[0]=='на'))
+
+
 def _question_replacement(word,suffix,morph,prefix=''):
  """Recover the unexpressed object of the colloquial question where present."""
  after=re.findall(r'[а-яё]+',suffix.casefold())
  pronouns={'я','мы','ты','вы','он','она','оно','они'}
  if word=='нахуя':return 'зачем'
+ # Postposed colloquial emphasis follows an interrogative, while the
+ # same root after a movement/imperative verb is a directional insult.
+ if word in {'нахуй','нахуи'} and re.search(r'\b(?:смысле|что|чего|кто|кого|зачем|почему|где|куда|откуда|когда|как)\s*$',prefix,re.I):
+  if not after or after[0] in pronouns or '?' in suffix:return 'вообще'
  if word in {'нахуй','нахуи'} and not re.search(r'[а-яё]',prefix,re.I) and after and after[0] in pronouns|{'это','надо','нужно'}:
   return 'зачем'
  if not _QUESTION_MARKER.fullmatch(word):return None
@@ -789,7 +809,7 @@ def _contextual_fallback(source,token,start,morph):
  # across softened and original spellings of the detected root.
  question=_question_replacement(word,suffix,morph,prefix)
  if question:return question
- if _INDIFFERENCE_FORMS.fullmatch(word):return 'плевать' if after=='на' else 'всё равно'
+ if _indifference_intent(word,prefix,suffix):return 'плевать' if after=='на' else 'всё равно'
  quantity=_quantity_replacement(word,suffix,morph)
  if quantity:return quantity
  if word in {'нихера','нифига'}:return 'ничего'
@@ -1092,7 +1112,7 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
   normalized_token=model_token.casefold().replace('ё','е')
   question=_question_replacement(normalized_token,suffix,morph,prefix)
   interjection=_is_blya_interjection(normalized_token,prefix,suffix,morph) or normalized_token in _EXCLAMATION_VARIANTS
-  indifference=_INDIFFERENCE_FORMS.fullmatch(normalized_token)
+  indifference=_indifference_intent(normalized_token,prefix,suffix)
   quantity=_quantity_replacement(normalized_token,suffix,morph)
   options=[]
   for attempt in range(2):
@@ -1132,7 +1152,7 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
      rejections.append('interjection_semantic_class')
      continue
     if question and replacement.casefold().replace('ё','е') not in (
-        {'что','чего'} if question=='что' else {'почему','зачем','с чего'}):
+        {'что','чего'} if question=='что' else {'вообще','же','собственно'} if question=='вообще' else {'почему','зачем','с чего'}):
      rejections.append('question_semantic_class')
      continue
     normalized_choice=replacement.casefold().replace('ё','е')

@@ -14,7 +14,7 @@ STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 32
+PACK_PROCESSING_VERSION = 33
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')
@@ -62,6 +62,8 @@ PUBLIC_ERRORS = {
     'pack_check': 'Пока не получилось проверить готовый набор. Попробуй отправить ссылку ещё раз. ' + SUPPORT,
     'pack_retry': 'Не получилось собрать набор — отправь ссылку ещё раз, готовые стикеры сохранены. ' + SUPPORT,
     'pack_cleanup': 'Не получилось завершить набор. ' + SUPPORT,
+    'pack_empty': 'Фильтр исключил все стикеры, поэтому новый набор не создан.',
+    'family_check_failed': 'Не получилось проверить содержание стикеров, поэтому новый набор пока не создан. Попробуй обработать его позже.',
 }
 
 
@@ -179,7 +181,7 @@ def keyboard():
     k.row('Стикер', 'Стикерпак')
     k.row('Надписи на видео')
     k.row('Облачная проверка')
-    k.row('⚙️ Настройки')
+    k.row('⚙️ Настройки', 'Семейный фильтр')
     return k
 
 def progress_bar(done, total, width=10):
@@ -436,6 +438,8 @@ def main(resume_pack=None, *, dispatcher=None):
     token = win32crypt.CryptUnprotectData(TOKEN.read_bytes(), None, None, None, 0)[1].decode()
     bot = telebot.TeleBot(token, threaded=True)
     state_lock = threading.Lock()
+    pack_choice_lock = threading.Lock()
+    pending_pack_choices = {}
     dispatcher = dispatcher if dispatcher is not None else JobDispatcher()
 
     def safe_message(fn):
@@ -494,6 +498,33 @@ def main(resume_pack=None, *, dispatcher=None):
         options = types.InlineKeyboardMarkup()
         options.row(types.InlineKeyboardButton(('✅ ' if selected == 'rewrite' else '') + 'Замена слов', callback_data='censor_mode_rewrite'),
                     types.InlineKeyboardButton(('✅ ' if selected == 'blur' else '') + 'Размытие', callback_data='censor_mode_blur'))
+        return options
+
+    def family_filter_keyboard(enabled):
+        options = types.InlineKeyboardMarkup()
+        options.row(types.InlineKeyboardButton(('✅ ' if enabled else '') + 'Включить', callback_data='family_filter_on'),
+                    types.InlineKeyboardButton(('✅ ' if not enabled else '') + 'Выключить', callback_data='family_filter_off'))
+        return options
+
+    def family_filter_text(enabled):
+        return ('Семейный фильтр ' + ('включён' if enabled else 'выключен') + '\n\n'
+                'При включении из копии пака исключаются распознанные непристойные картинки. '
+                'Проверка локальная. Перед отправкой детям посмотри готовый набор.')
+
+    def pack_choice_text(choices):
+        text_mode = 'замена слов' if choices['censor_mode'] == 'rewrite' else 'размытие надписей'
+        picture_mode = 'исключить непристойные' if choices['family_filter_enabled'] else 'оставить все'
+        return ('Как обработать стикерпак?\n\nНадписи: '+text_mode+'.\nКартинки: '+picture_mode+'.\n\n'
+                'Бот создаст отдельную копию набора.')
+
+    def pack_choice_keyboard(choices):
+        options = types.InlineKeyboardMarkup()
+        options.row(types.InlineKeyboardButton(('✅ ' if choices['censor_mode']=='rewrite' else '')+'Замена слов', callback_data='pack_choice_rewrite'),
+                    types.InlineKeyboardButton(('✅ ' if choices['censor_mode']=='blur' else '')+'Размытие', callback_data='pack_choice_blur'))
+        options.row(types.InlineKeyboardButton(('✅ ' if not choices['family_filter_enabled'] else '')+'Оставить картинки', callback_data='pack_choice_keep'),
+                    types.InlineKeyboardButton(('✅ ' if choices['family_filter_enabled'] else '')+'Исключить непристойные', callback_data='pack_choice_remove'))
+        options.row(types.InlineKeyboardButton('Обработать', callback_data='pack_choice_start'),
+                    types.InlineKeyboardButton('Отмена', callback_data='pack_choice_cancel'))
         return options
 
     def censor_mode_text(selected):
@@ -577,6 +608,25 @@ def main(resume_pack=None, *, dispatcher=None):
         bot.edit_message_text(censor_mode_text(selected), chat_id=msg.chat.id,
                               message_id=msg.message_id, reply_markup=censor_mode_keyboard(selected))
 
+    @bot.callback_query_handler(func=lambda call: call.data in ('family_filter_on', 'family_filter_off'))
+    @safe_callback
+    def select_family_filter(call):
+        msg = call.message
+        if not msg or msg.chat.type != 'private' or not call.from_user or msg.chat.id != call.from_user.id:
+            bot.answer_callback_query(call.id)
+            return
+        enabled = call.data == 'family_filter_on'
+        with state_lock:
+            state = load_state()
+            if not isinstance(state.get('owner'), int):
+                bot.answer_callback_query(call.id)
+                return
+            settings(state, call.from_user.id)['family_filter_enabled'] = enabled
+            save_state(state)
+        bot.answer_callback_query(call.id, 'Настройка сохранена')
+        bot.edit_message_text(family_filter_text(enabled), chat_id=msg.chat.id,
+                              message_id=msg.message_id, reply_markup=family_filter_keyboard(enabled))
+
     @bot.message_handler(commands=['start'])
     @safe_message
     def start(msg):
@@ -604,7 +654,7 @@ def main(resume_pack=None, *, dispatcher=None):
             raise PublicError('too_large')
         target.write_bytes(bot.download_file(info.file_path))
 
-    def process_sticker(sticker, directory, progress, label='', cloud_vision=False, user_id=None, mode=None):
+    def process_sticker(sticker, directory, progress, label='', cloud_vision=False, user_id=None, mode=None, family_filter=False):
         mode = mode if mode in ('rewrite', 'blur') else censor_mode(user_id)
         animated = bool(getattr(sticker, 'is_animated', False))
         video = bool(getattr(sticker, 'is_video', False))
@@ -615,6 +665,10 @@ def main(resume_pack=None, *, dispatcher=None):
         source = directory / ('source.tgs' if animated else 'source.webm' if video else 'source.webp')
         out = directory / ('result.webm' if animated or video else 'result.webp')
         download(sticker.file_id, getattr(sticker, 'file_size', None), source, progress)
+        screen = None
+        if family_filter:
+            from sticker_moderation import StickerScreen
+            screen = StickerScreen()
         if not label:
             capture_owner_sample(source, user_id, 'animated' if animated else 'video' if video else 'static')
         progress.update((label+' ' if label else '')+'Распознаю надписи…')
@@ -629,6 +683,14 @@ def main(resume_pack=None, *, dispatcher=None):
             if mode == 'rewrite':
                 trace = new_rewrite_trace('animated_sticker')
                 options['frame_censor'] = make_rewrite_frame_censor(diagnostic=trace)
+            if screen is not None:
+                from video_sticker import _censor_frame
+                base_censor = options.get('frame_censor', censor_image)
+                def screened_frame(frame, destination):
+                    screen.before_frame(frame)
+                    # Preserve the ordinary OCR, including its transparent crop pass.
+                    return _censor_frame(frame, destination, base_censor)
+                options['frame_censor'] = screened_frame
             try:
                 report = (censor_tgs_sticker if animated else censor_video_sticker)(source, out, **options)
                 if mode == 'rewrite':
@@ -642,13 +704,18 @@ def main(resume_pack=None, *, dispatcher=None):
                 progress.set_estimate(None)
             fmt = 'video'
         else:
+            if screen is not None:
+                screen.before_frame(source)
             report = censor_static(source, out, cloud_vision, user_id, mode=mode, progress=progress)
             fmt = 'static'
         if not out.is_file(): raise RuntimeError('Sticker processor did not create an output file.')
         count = report['censored']
         count = len(count) if isinstance(count, list) else int(count)
         from rewrite_pipeline import unresolved_rewrite_count
-        return out, fmt, count, animated, unresolved_rewrite_count(report) if mode=='rewrite' else 0
+        if screen is not None and not screen.frames:
+            raise RuntimeError('No source frames checked by family filter')
+        return (out, fmt, count, animated, unresolved_rewrite_count(report) if mode=='rewrite' else 0,
+                screen.evidence() if screen is not None else None)
 
     def image_job(chat, file_id, size, progress, preferences):
         mode = preferences.get('censor_mode','rewrite')
@@ -665,7 +732,7 @@ def main(resume_pack=None, *, dispatcher=None):
     def sticker_job(chat, sticker, progress, preferences):
         mode = preferences.get('censor_mode','rewrite')
         with tempfile.TemporaryDirectory(prefix='bot-', dir=ROOT) as td:
-            out, fmt, count, converted, missing = process_sticker(sticker, Path(td), progress, cloud_vision=preferences.get('cloud_vision_enabled') is True, user_id=chat, mode=mode)
+            out, fmt, count, converted, missing, _ = process_sticker(sticker, Path(td), progress, cloud_vision=preferences.get('cloud_vision_enabled') is True, user_id=chat, mode=mode)
             progress.update('Отправляю стикер…')
             with out.open('rb') as f: bot.send_sticker(chat, f)
             if missing:
@@ -747,9 +814,11 @@ def main(resume_pack=None, *, dispatcher=None):
                 else: bot.send_audio(chat, f, caption='Проверьте результат на пропущенные слова.')
 
     def pack_job(msg, source_name, progress, preferences):
+        from sticker_moderation import MODERATION_VERSION, ExcludedSticker, ScreenUnavailable
         user_id = msg.from_user.id
         use_cloud = preferences.get('cloud_vision_enabled') is True
         selected_mode = preferences.get('censor_mode','rewrite')
+        family_filter = preferences.get('family_filter_enabled') is True
         progress.update('Получаю состав стикерпака…')
         try:
             original = bot.get_sticker_set(source_name)
@@ -776,7 +845,8 @@ def main(resume_pack=None, *, dispatcher=None):
         # Old checkpoints remain intact; a pipeline revision gets a separate
         # namespace so no stale processed sticker or old set is reused.
         job = jobs / ('pack-' + source_name + ('-cloud' if use_cloud else '') + user_suffix
-                      + '-v' + str(PACK_PROCESSING_VERSION) + ('-blur' if selected_mode == 'blur' else ''))
+                      + '-v' + str(PACK_PROCESSING_VERSION) + ('-blur' if selected_mode == 'blur' else '')
+                      + ('-family' if family_filter else ''))
         job.mkdir(exist_ok=True)
         if (job / 'release.hold').exists():
             raise PublicError('pack_wait')
@@ -804,7 +874,9 @@ def main(resume_pack=None, *, dispatcher=None):
                     manifest.get('processing_version') != PACK_PROCESSING_VERSION or
                     manifest.get('user_id') != user_id or
                     manifest.get('cloud_vision') != use_cloud or
-                    manifest.get('censor_mode') != selected_mode):
+                    manifest.get('censor_mode') != selected_mode or
+                    manifest.get('family_filter', False) != family_filter or
+                    (family_filter and manifest.get('moderation_version') != MODERATION_VERSION)):
                 raise PublicError('pack_changed')
         else:
             name = allocate_pack_name()
@@ -812,16 +884,29 @@ def main(resume_pack=None, *, dispatcher=None):
                         'naming_version': 2, 'user_id': user_id, 'source': source_name,
                         'inventory': ids, 'cloud_vision': use_cloud, 'censor_mode': selected_mode,
                         'name': name, 'status': 'processing', 'items': {}}
+            if family_filter:
+                manifest.update(family_filter=True, moderation_version=MODERATION_VERSION)
             save_manifest(manifest)
         name = manifest['name']
         total = len(stickers)
         entries = []
         converted_tgs = False
-        completed = sum(1 for item in manifest['items'].values() if item.get('status') == 'processed')
+        completed = sum(1 for item in manifest['items'].values() if item.get('status') in ('processed','excluded'))
+        excluded_count = 0
         progress.update('Стикеры: '+progress_bar(completed, total), force=True)
         for index, sticker in enumerate(stickers, 1):
             key = str(index)
             item = manifest['items'].get(key)
+            if item and item.get('status') == 'excluded':
+                moderation = item.get('moderation', {})
+                source_path = job / item.get('source_path', '')
+                if (not family_filter or item.get('source_unique_id') != ids[index-1] or
+                    moderation.get('version') != MODERATION_VERSION or moderation.get('status') != 'excluded' or
+                    not moderation.get('reason') or not source_path.resolve().is_relative_to(job.resolve()) or
+                    not source_path.is_file() or hashlib.sha256(source_path.read_bytes()).hexdigest() != item.get('source_sha256')):
+                    raise PublicError('pack_wait')
+                excluded_count += 1
+                continue
             if item and item.get('status') == 'processed':
                 out = job / item['path']
                 if not out.resolve().is_relative_to(job.resolve()):
@@ -829,6 +914,11 @@ def main(resume_pack=None, *, dispatcher=None):
                 if (item.get('source_unique_id') != ids[index-1] or not out.is_file() or
                     hashlib.sha256(out.read_bytes()).hexdigest() != item.get('sha256')):
                     raise PublicError('pack_wait')
+                if family_filter:
+                    moderation = item.get('moderation', {})
+                    if (moderation.get('version') != MODERATION_VERSION or moderation.get('status') != 'not_flagged' or
+                        not isinstance(moderation.get('frames'), int) or moderation['frames'] < 1):
+                        raise PublicError('pack_wait')
                 fmt, count, converted = item['format'], item['found'], bool(item.get('converted_tgs'))
             else:
                 stage = f'Готово {completed} из {total}. Стикер {index} из {total}.'
@@ -836,7 +926,25 @@ def main(resume_pack=None, *, dispatcher=None):
                 folder = job / (f'{index:03d}-' + secrets.token_hex(4))
                 folder.mkdir()
                 try:
-                    out, fmt, count, converted, missing = process_sticker(sticker, folder, progress, stage, cloud_vision=use_cloud, user_id=user_id, mode=selected_mode)
+                    out, fmt, count, converted, missing, moderation = process_sticker(sticker, folder, progress, stage, cloud_vision=use_cloud, user_id=user_id, mode=selected_mode, family_filter=family_filter)
+                except ExcludedSticker as exc:
+                    sources = list(folder.glob('source.*'))
+                    if not family_filter or len(sources) != 1 or not sources[0].is_file():
+                        raise PublicError('pack_wait') from exc
+                    source_path = sources[0]
+                    manifest['items'][key] = {'index':index, 'source_unique_id':ids[index-1], 'status':'excluded',
+                        'moderation':exc.assessment, 'source_path':str(source_path.relative_to(job)),
+                        'source_sha256':hashlib.sha256(source_path.read_bytes()).hexdigest()}
+                    manifest.pop('last_error', None)
+                    save_manifest(manifest)
+                    completed += 1
+                    excluded_count += 1
+                    progress.update('Стикеры: '+progress_bar(completed, total))
+                    continue
+                except ScreenUnavailable as exc:
+                    manifest['last_error'] = {'index':index, 'stage':'moderation', 'type':type(exc).__name__}
+                    save_manifest(manifest)
+                    raise PublicError('family_check_failed') from exc
                 except Exception as exc:
                     manifest['last_error'] = {'index':index,'type':type(exc).__name__}
                     save_manifest(manifest)
@@ -844,6 +952,8 @@ def main(resume_pack=None, *, dispatcher=None):
                 item = {'index': index, 'source_unique_id':ids[index-1], 'status':'processed',
                         'format':fmt, 'found':count, 'converted_tgs':converted, 'rewrite_unresolved':missing,
                         'path':str(out.relative_to(job)), 'sha256':hashlib.sha256(out.read_bytes()).hexdigest()}
+                if family_filter:
+                    item['moderation'] = moderation
                 manifest['items'][key] = item
                 manifest.pop('last_error',None)
                 save_manifest(manifest)
@@ -851,8 +961,22 @@ def main(resume_pack=None, *, dispatcher=None):
                 progress.update('Стикеры: '+progress_bar(completed, total))
             converted_tgs |= converted
             entries.append((sticker, out, item))
-        if len(entries) != total or completed != total:
+        if len(entries) + excluded_count != total or completed != total:
             raise RuntimeError('Not all stickers were processed.')
+        kept_total = len(entries)
+        if not kept_total:
+            manifest['status'] = 'empty'
+            save_manifest(manifest)
+            raise PublicError('pack_empty')
+        manifest['excluded_count'] = excluded_count
+        manifest['included_count'] = kept_total
+        save_manifest(manifest)
+        def send_pack_link():
+            bot.send_message(msg.chat.id, f'https://t.me/addstickers/{name}')
+            if family_filter:
+                bot.send_message(msg.chat.id, f'Семейный фильтр: исключено {excluded_count} из {total}. В наборе {kept_total} стикеров. Перед отправкой детям проверь набор.')
+            if any(item.get('rewrite_unresolved',0) for _,_,item in entries):
+                bot.send_message(msg.chat.id, REWRITE_PARTIAL)
         progress.update('Стикеры: '+progress_bar(completed, total), force=True)
         if manifest.get('status') in ('complete', 'identity_unverified'):
             final = bot.get_sticker_set(name)
@@ -868,8 +992,7 @@ def main(resume_pack=None, *, dispatcher=None):
             save_manifest(manifest)
             progress.update('Набор готов. Проверьте стикеры на пропуски распознавания.')
             try:
-                bot.send_message(msg.chat.id, f'https://t.me/addstickers/{name}')
-                if any(item.get('rewrite_unresolved',0) for _,_,item in entries):bot.send_message(msg.chat.id, REWRITE_PARTIAL)
+                send_pack_link()
             except Exception as exc:
                 raise PublicError('pack_ready', link=f'https://t.me/addstickers/{name}') from exc
             return
@@ -877,7 +1000,7 @@ def main(resume_pack=None, *, dispatcher=None):
         for index, (sticker, out, item) in enumerate(entries, 1):
             fmt = item['format']
             if not item.get('uploaded_file_id') or not item.get('uploaded_unique_id'):
-                progress.update('Загрузка: '+progress_bar(index-1, total))
+                progress.update('Загрузка: '+progress_bar(index-1, kept_total))
                 try:
                     with out.open('rb') as f:
                         uploaded = bot.upload_sticker_file(msg.from_user.id,
@@ -885,9 +1008,9 @@ def main(resume_pack=None, *, dispatcher=None):
                     if not getattr(uploaded, 'file_id', None) or not getattr(uploaded, 'file_unique_id', None):
                         raise RuntimeError('Telegram did not return uploaded sticker identifiers.')
                 except Exception as exc:
-                    manifest['last_error'] = {'index':index,'type':type(exc).__name__,'stage':'upload'}
+                    manifest['last_error'] = {'index':item['index'],'type':type(exc).__name__,'stage':'upload'}
                     save_manifest(manifest)
-                    raise PublicError('pack_item', index=index, total=total) from exc
+                    raise PublicError('pack_item', index=item['index'], total=total) from exc
                 item['uploaded_file_id'] = uploaded.file_id
                 item['uploaded_unique_id'] = getattr(uploaded, 'file_unique_id', None)
                 save_manifest(manifest)
@@ -929,7 +1052,7 @@ def main(resume_pack=None, *, dispatcher=None):
             manifest['status'] = 'publishing'
             save_manifest(manifest)
             for i, entry in enumerate(uploaded_entries[50:], 51):
-                progress.update('Создание набора: '+progress_bar(i-1, total))
+                progress.update('Создание набора: '+progress_bar(i-1, kept_total))
                 if not bot.add_sticker_to_set(msg.from_user.id, name, entry.emoji_list, sticker=entry):
                     raise RuntimeError('Telegram did not confirm sticker addition.')
             progress.update('Проверяю состав нового набора…')
@@ -960,8 +1083,7 @@ def main(resume_pack=None, *, dispatcher=None):
         save_manifest(manifest)
         progress.update('Набор готов. Проверь стикеры на пропущенные слова.', force=True)
         try:
-            bot.send_message(msg.chat.id, f'https://t.me/addstickers/{name}')
-            if any(item.get('rewrite_unresolved',0) for _,_,item in entries):bot.send_message(msg.chat.id, REWRITE_PARTIAL)
+            send_pack_link()
         except Exception as exc:
             raise PublicError('pack_ready', link=f'https://t.me/addstickers/{name}') from exc
 
@@ -1110,7 +1232,17 @@ def main(resume_pack=None, *, dispatcher=None):
         if not authorized(msg): return
         match=re.fullmatch(r'https?://t\.me/addstickers/([A-Za-z0-9_]+)/*', msg.text.strip(), re.I)
         if match:
-            run_job(msg,lambda progress,preferences: pack_job(msg,match.group(1),progress,preferences),kind='pack',lane='pack')
+            preferences = settings(load_state(), msg.from_user.id)
+            choices = {'censor_mode':censor_mode(msg.from_user.id),
+                       'family_filter_enabled':preferences.get('family_filter_enabled') is True}
+            sent = bot.send_message(msg.chat.id, pack_choice_text(choices), reply_markup=pack_choice_keyboard(choices))
+            with pack_choice_lock:
+                cutoff = time.monotonic()-1800
+                for key in list(pending_pack_choices):
+                    if pending_pack_choices[key]['time'] < cutoff:
+                        pending_pack_choices.pop(key)
+                pending_pack_choices[(msg.chat.id,sent.message_id)] = {'time':time.monotonic(),
+                    'user_id':msg.from_user.id,'message':msg,'source':match.group(1),'choices':choices}
         elif msg.text == 'Надписи на видео':
             with state_lock:
                 state=load_state()
@@ -1122,6 +1254,9 @@ def main(resume_pack=None, *, dispatcher=None):
         elif msg.text == '⚙️ Настройки':
             selected = censor_mode(msg.from_user.id)
             bot.send_message(msg.chat.id, censor_mode_text(selected), reply_markup=censor_mode_keyboard(selected))
+        elif msg.text == 'Семейный фильтр':
+            enabled = settings(load_state(), msg.from_user.id).get('family_filter_enabled') is True
+            bot.send_message(msg.chat.id, family_filter_text(enabled), reply_markup=family_filter_keyboard(enabled))
         elif msg.text == 'Облачная проверка':
             options = types.InlineKeyboardMarkup()
             options.row(types.InlineKeyboardButton('Включить', callback_data='cloud_vision_on'),
@@ -1135,7 +1270,7 @@ def main(resume_pack=None, *, dispatcher=None):
                 settings(state,msg.from_user.id)['cloud_vision_consent_pending'] = {'time': time.time(), 'message_id': sent.message_id}
                 save_state(state)
         elif msg.text == 'Стикерпак':
-            bot.reply_to(msg,'Пришли ссылку на стикерпак — я обработаю его и верну новую ссылку. Анимированные стикеры тоже можно!')
+            bot.reply_to(msg,'Пришли ссылку на стикерпак. Я предложу выбрать способ обработки надписей и картинок, затем верну новую ссылку. Анимированные стикеры тоже можно.')
         elif msg.text == 'Картинка':
             bot.reply_to(msg,'Пришли фото либо файл PNG, JPG, WebP или GIF.')
         elif msg.text == 'Видео и аудио':
@@ -1144,6 +1279,45 @@ def main(resume_pack=None, *, dispatcher=None):
             bot.reply_to(msg,'Пришли стикер — я обработаю его и отправлю обратно. Анимация может занять несколько минут.')
         else:
             bot.reply_to(msg,'Пришлите картинку, стикер, видео, аудио или ссылку на стикерпак. Размер файла — до 20 МБ.')
+
+    @bot.callback_query_handler(func=lambda call: call.data in ('pack_choice_rewrite','pack_choice_blur', 'pack_choice_keep', 'pack_choice_remove', 'pack_choice_start','pack_choice_cancel'))
+    @safe_callback
+    def choose_pack_processing(call):
+        message = call.message
+        if not message or not call.from_user or message.chat.type != 'private' or message.chat.id != call.from_user.id:
+            bot.answer_callback_query(call.id)
+            return
+        key = (message.chat.id,message.message_id)
+        with pack_choice_lock:
+            pending = pending_pack_choices.get(key)
+            if not pending or pending['user_id'] != call.from_user.id or time.monotonic()-pending['time'] > 1800:
+                pending_pack_choices.pop(key,None)
+                pending = None
+            else:
+                action = call.data.removeprefix('pack_choice_')
+                if action in ('rewrite','blur'):
+                    pending['choices']['censor_mode'] = action
+                elif action in ('keep','remove'):
+                    pending['choices']['family_filter_enabled'] = action == 'remove'
+                if action in ('start','cancel'):
+                    pending_pack_choices.pop(key)
+                choices = dict(pending['choices'])
+        if pending is None:
+            bot.answer_callback_query(call.id, 'Пришли ссылку ещё раз.',show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        if action == 'cancel':
+            bot.edit_message_text('Обработка стикерпака отменена.', chat_id=message.chat.id,message_id=message.message_id)
+        elif action == 'start':
+            bot.edit_message_text('Настройки стикерпака выбраны.',chat_id=message.chat.id,message_id=message.message_id)
+            original = pending['message']
+            source_name = pending['source']
+            def selected_pack(progress, preferences):
+                pack_job(original,source_name,progress,{**preferences,**choices})
+            run_job(original,selected_pack,kind='pack',lane='pack')
+        else:
+            bot.edit_message_text(pack_choice_text(choices),chat_id=message.chat.id,message_id=message.message_id,
+                                  reply_markup=pack_choice_keyboard(choices))
 
     bot.set_my_commands([types.BotCommand('start','Начать')])
     if resume_pack:
