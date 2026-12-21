@@ -47,6 +47,19 @@ class LineSemanticTests(unittest.TestCase):
                 self.assertEqual(result['expected'],expected)
                 self.assertFalse(result['unresolved'])
 
+    def test_whole_question_idiom_preserves_surrounding_words_and_punctuation(self):
+        for original,expected in (
+                ('С хуя ли?', 'С какой стати?'),
+                ('А с хуя ли я должен?', 'А с какой стати я должен?'),
+                ('СХУЯЛИ ОН РЕШИЛ?', 'С КАКОЙ СТАТИ ОН РЕШИЛ?'),
+                ('С хуя ль я должен?', 'С какой стати я должен?')):
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+                self.assertEqual(len(result['edits']),1)
+                self.assertEqual(result['edits'][0]['basis'],'contextual_idiom')
+
     def test_terminal_marker_preserves_slang_even_in_merged_ocr(self):
         for original in ('я флексер блять','я флексер блядь','яфлексерблять',
                          'я флексерблять','я стримерблять'):

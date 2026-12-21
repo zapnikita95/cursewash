@@ -61,6 +61,10 @@ class LineOCRTest(unittest.TestCase):
         self.assertEqual([w['text'] for w in fused['words']],['хуле','ты','мне','скажешь'])
         self.assertFalse(any(w['profane'] for w in sample('о хуле')['words']))
         self.assertFalse(any(w['profane'] for w in sample('хулиган')['words']))
+        self.assertEqual([w['text'] for w in sample('хуля ты смеёшься')['words'] if w['profane']],['хуля'])
+        self.assertFalse(any(w['profane'] for w in sample('хуля начальство')['words']))
+        self.assertFalse(any(w['profane'] for w in sample('хуля это решение')['words']))
+        self.assertFalse(any(w['profane'] for w in sample('похвала')['words']))
 
     def test_fused_neutral_slang_with_uncertain_terminal_expletive(self):
         for text,spaced in [('яфлексер длять','я флексер длять'),

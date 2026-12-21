@@ -16,6 +16,18 @@ class RussianProfanityTests(unittest.TestCase):
                 self.assertEqual(profanity_spans(phrase),[])
         self.assertEqual(find_profanity('К хуле, блять, прибегли'),['блять'])
 
+    def test_source_backed_colloquial_variants_and_neutral_lookalikes(self):
+        for word in ('пох','похую','похуям','блеать','йопт','йопта','ёптыть'):
+            with self.subTest(word=word):
+                self.assertEqual(find_profanity(word),[word])
+                self.assertTrue(profanity_spans(word))
+        self.assertEqual(find_profanity('хуля ты смеёшься?'),['хуля'])
+        self.assertEqual(find_profanity('Ушёл, хуля начальство, блять'),['блять'])
+        for phrase in ('хуля судьбу','хуля это решение','блеять','похвала','похолодало','хулиган'):
+            with self.subTest(phrase=phrase):
+                self.assertFalse(is_profanity(phrase))
+                self.assertEqual(profanity_spans(phrase),[])
+
     def test_new_verbal_and_vowel_variants(self):
         for word in ('уебешь','уебете','хуею','охуеваю','долбаёбы','гавно','трахнуть','потрахнул'):
             self.assertTrue(is_profanity(word),word)

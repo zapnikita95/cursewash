@@ -15,6 +15,25 @@ class GuardedModelTests(unittest.TestCase):
     self.assertIsNone(guarded_model_replacement(context,target,proposer=sample((wrong,[]))))
     selected=guarded_model_replacement(context,target,proposer=sample((wrong,[])),allow_fallback=True)
     self.assertEqual(selected['replacement'],correct)
+ def test_colloquial_variants_preserve_discourse_function(self):
+  for context,target,wrong,correct in (
+   ('хули ты так сделал?','хули','что','зачем'),
+   ('хуля ты смеёшься?','хуля','запутаюсь','зачем'),
+   ('нахуй ты пришёл?','нахуй','прочь','зачем'),
+   ('мне пох на них','пох','офигею','плевать'),
+   ('мне похую','похую','офигею','всё равно'),
+   ('мне похуям','похуям','по чертям','всё равно'),
+   ('у меня дохуя дел','дохуя','ничего','много'),
+   ('я нихуя не понял','нихуя','много','ничего'),
+   ('я нихуя не спал','нихуя','ничего','совсем'),
+   ('нехуя делать','нехуя','много','нечего'),
+   ('йопт, опять','йопт','запутаюсь','ё-моё'),
+   ('блеать, опять','блеать','запутаюсь','блин')):
+   with self.subTest(context=context):
+    self.assertIsNone(guarded_model_replacement(context,target,proposer=sample((wrong,[]))))
+    result=guarded_model_replacement(context,target,proposer=sample((wrong,[])),allow_fallback=True)
+    self.assertEqual(result['replacement'],correct)
+  self.assertIsNone(guarded_model_replacement('хуля судьбу','хуля',proposer=sample(('зачем',[])),allow_fallback=True))
  def test_merged_slang_cannot_disappear_in_model_draft(self):
   result=guarded_model_replacement('яфлексерблять','яфлексерблять',
    proposer=sample(('запутаюсь',[])),allow_fallback=True)

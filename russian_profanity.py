@@ -75,8 +75,13 @@ def _safe_token(token: str) -> bool:
     return bool(_SAFE.fullmatch(token)) and next(_unambiguous_hits(token),None) is None
 
 
-_QUESTION_FORMS = re.compile(r'^хул{1,2}[ие]$|^хуль$')
+_QUESTION_FORMS = re.compile(r'^хул{1,2}[ие]$|^хуль$|^хуля$')
+_HULYA_SUBJECTS = {'я','мы','ты','вы','он','она','оно','они'}
 _HULA_PREPOSITIONS = {'о','об','обо','к','ко','по','при','в','во'}
+
+
+def _is_hulya_question(following, has_previous: bool) -> bool:
+    return normalize_token(following) in _HULYA_SUBJECTS if following else not has_previous
 
 
 def _token_matches(text: str):
@@ -89,6 +94,13 @@ def _token_matches(text: str):
                 and text[previous.end():match.start()].isspace()):
             previous=match
             continue
+        if token=='хуля':
+            # The gerund of «хулить» has the same spelling. A following
+            # subject is strong evidence for the colloquial question.
+            following=re.match(r'\s+([а-яё]+)\b',text[match.end():],re.I)
+            if not _is_hulya_question(following.group(1) if following else None, previous is not None):
+                previous=match
+                continue
         yield match
         previous=match
 
@@ -103,7 +115,8 @@ def is_profanity(text: str) -> bool:
             return True
         if any(pattern.fullmatch(token) for pattern,_ in _VULGAR_COMPOUNDS):
             return True
-        if token in {'бля', 'лять', 'еб', 'епт', 'епта', 'хули', 'хер', 'хера', 'херу', 'хером', 'нахер',
+        if token in {'бля', 'блеать', 'лять', 'еб', 'епт', 'епта', 'иопт', 'иопта', 'ептыть', 'пох',
+                     'хули', 'хер', 'хера', 'херу', 'хером', 'нахер',
                      'похер', 'нихера', 'хрен', 'нахрен', 'похрен'}:
             return True
         if _CYRILLIC.search(token):

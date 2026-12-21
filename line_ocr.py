@@ -19,7 +19,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
-from russian_profanity import is_profanity, normalize_token, profanity_spans, _HULA_PREPOSITIONS
+from russian_profanity import is_profanity, normalize_token, profanity_spans, _HULA_PREPOSITIONS, _is_hulya_question
 
 
 class LineOCRError(RuntimeError):
@@ -766,6 +766,15 @@ def _words(text, chars, line_box, alternate_text=None):
                 and text[previous['end']:word['start']].isspace()):
             word['profane']=False
             word['contextual_exception']='hula_noun'
+    for index,word in enumerate(merged):
+        if word['normalized']!='хуля':
+            continue
+        following=merged[index+1] if index+1<len(merged) else None
+        gap=text[word['end']:following['start']] if following else None
+        subject=following['normalized'] if following and (not gap or gap.isspace()) else None
+        if not _is_hulya_question(subject,index>0):
+            word['profane']=False
+            word['contextual_exception']='hula_gerund'
     for word,following in zip(merged,merged[1:]):
         if _geographic_title(word,following,text[word['end']:following['start']]):
             word['profane']=False
