@@ -74,6 +74,8 @@ _INSULT_LEMMAS={'дуралей','гад','гадина','подлец','под�
 # noun forms against real proxy paradigms before guessing word boundaries.
 # stem, grammatical proxy lemma, proxy stem, neutral equivalents, class
 _NOUN_FAMILIES=(
+ ('(?:ебл[её]т|ебальник)','билет','билет',('лицо','морда','физиономия','фейс','лик'),'face'),
+ ('ебал','зеркало','зеркал',('лицо','морда','физиономия','фейс','лик'),'face'),
  ('п[ие]зд[оа]бол','болтун','болтун',('болтун','врун','лжец','лгун','брехун','обманщик','пустослов','балабол'),'liar'),
  ('п[ие]зд[оа]больщик','сапожник','сапожник',('болтун','врун','лжец','лгун','брехун','обманщик','пустослов'),'liar'),
  ('п[ие]зд[оа]болк','болтушка','болтушк',('болтушка','лгунья','врунья','обманщица'),'liar'),
@@ -172,8 +174,30 @@ def _noun_intent(token,prefix,suffix,morph):
  form=_noun_form(token,morph)
  if not form:return None
  word=token.casefold().replace('ё','е')
+ if form[0]=='face':
+  previous=re.findall(r'[а-яё]+',prefix.casefold())
+  following=re.findall(r'[а-яё]+',suffix.casefold())
+  # The identical past-tense verb forms are not anatomical nouns unless
+  # their context explicitly establishes that role.
+  if word in {'ебал','ебала'}:
+   genitive_governor={'нет','без','от','до','около','из','у','с','со','после','для',
+                      'много','мало','несколько','этого','твоего','моего','своего','нашего','вашего'}
+   genitive_modifier=bool(previous and any(p.tag.POS=='ADJF' and p.tag.case=='gent'
+                                          for p in morph.parse(previous[-1])))
+   if not (previous and previous[-1] in genitive_governor or genitive_modifier):return None
+  if word=='ебало' and previous and previous[-1] in {'оно','оно-то'} and following:
+   return None
+  # A stand-alone nominal predicate/direct address can denote the person.
+  # Otherwise the word retains its anatomical role, even beside pronouns.
+  if previous and previous[-1] in {'ты','вы','он','она','эй','слышь'} and (
+      not following or suffix.lstrip().startswith(',')):
+   return ('insult',('наглец','болван','дурак'),frozenset(_INSULT_LEMMAS|{'наглец','дурак'}),form[3])
+  if previous and any(w in {'завали','закрой','запаяй','заткни'} for w in previous[-2:]):
+   return ('face',('рот',),frozenset({'рот'}),form[3])
+  return form
  # These whole words often serve as interjections rather than nouns. The
  # existing contextual rules for them retain priority over declension.
+ if word=='блядь' and _is_blya_interjection(word,prefix,suffix,morph):return None
  if word in {'блядь','сука'}:
   if (not re.search(r'[а-яё]',prefix+suffix,re.I) or suffix.lstrip().startswith((',', '!', '?')) or
       re.search(r'\b(?:ч[её]|что|ну|да)\W*$',prefix,re.I)):return None
@@ -582,7 +606,11 @@ def _split_merged_token(token,morph):
   word=lower[start:end]
   if profanity_spans(word):return 'profane' if _recognized_profane_word(word,morph) else None
   if len(word)<3:return 'clean' if word in _SHORT_CLEAN else None
-  if not morph.word_is_known(word):return None
+  if not morph.word_is_known(word):
+   # Reuse the OCR vocabulary for reviewed, dictionary-unknown colloquial
+   # nouns. This is a lexical split, not a license to rewrite the prefix.
+   from line_ocr import _SLANG_NOUN
+   return 'clean' if _SLANG_NOUN.fullmatch(word) else None
   # Names/abbreviations frequently create false partitions of OCR runs
   # (e.g. a name inflection and a profanity, or stray abbreviation).
   disallowed={'Abbr','Name','Surn','Patr','Orgn','Geox'}
@@ -619,6 +647,13 @@ def _split_merged_token(token,morph):
  return None
 
 
+def _partial_final_blya(token):
+ """The observed obscenity occupies only the end of a larger OCR token."""
+ if not re.fullmatch(r'[а-яё]{6,80}',token,re.I):return False
+ marker=re.search(r'бля(?:ть|дь)?$',token,re.I)
+ return bool(marker and marker.start() and profanity_spans(token)==[(marker.start(),marker.end())])
+
+
 def _phrase_group(context,target,*,proposer,diagnostic,allow_fallback):
  """Rewrite individual obscenities and preserve every already-readable word."""
  from censor_rewrite import validate_phrase_preservation
@@ -641,6 +676,55 @@ def _phrase_group(context,target,*,proposer,diagnostic,allow_fallback):
   return None
  if profanity_spans(combined) or validate_phrase_preservation(target,combined):return None
  return combined
+
+
+def _is_blya_interjection(word,prefix,suffix,morph):
+ """Distinguish a conversational filler from the noun used as an insult."""
+ if word in {'бля','блять'}:return True
+ if word!='блядь':return False
+ left=re.findall(r'[а-яё]+',prefix.casefold())
+ right=re.findall(r'[а-яё]+',suffix.casefold())
+ if not left and not right:return True
+ if re.search(r'[,!?…]\s*$',prefix) or suffix.lstrip().startswith((',', '!', '?')):return True
+ if (left and left[-1] in {'чё','че','что','ну','да','блядь'}) or (right and right[0]=='блядь'):return True
+ # A completed nominal predicate followed by the marker is common in
+ # colloquial captions, including dictionary-unknown slang such as флексер.
+ if not right and len(left)>=2 and left[-2] in {'я','мы','ты','вы','он','она','оно','они'}:
+  return any(p.tag.POS in {'NOUN','ADJF','ADJS'} for p in morph.parse(left[-1]))
+ return False
+
+
+_QUESTION_MARKER=re.compile(r'хул{1,2}[ие]|хуль')
+_OBJECT_QUESTION_VERBS={'делать','сделать','хотеть','захотеть','сказать','говорить',
+                       'предлагать','предложить','спрашивать','спросить','дать','давать',
+                       'брать','взять','покупать','купить','искать','найти','выбрать','выбирать'}
+
+
+def _question_replacement(word,suffix,morph):
+ """Recover the unexpressed object of the colloquial question where present."""
+ if not _QUESTION_MARKER.fullmatch(word):return None
+ after=re.findall(r'[а-яё]+',suffix.casefold())
+ pronouns={'я','мы','ты','вы','он','она','оно','они'}
+ for i,part in enumerate(after[:7]):
+  forms=morph.parse(part)
+  object_predicate=(part in {'нужно','надо','нужен','нужна','нужны'} or
+      any(p.tag.POS in {'VERB','INFN'} and p.normal_form in _OBJECT_QUESTION_VERBS for p in forms))
+  if not object_predicate:
+   if forms and forms[0].tag.POS=='VERB':break
+   continue
+  # With an overt object the question asks about the reason or purpose.
+  # Stop at the next subject/predicate rather than taking an object from a
+  # separate sentence printed on the next line of a sticker.
+  explicit=False
+  for rest in after[i+1:i+5]:
+   if rest in pronouns:break
+   readings=morph.parse(rest)
+   if readings and readings[0].tag.POS=='VERB':break
+   if any(p.tag.POS in {'NOUN','NPRO'} and p.tag.case=='accs' for p in readings):
+    explicit=True;break
+  if not explicit:return 'что'
+  break
+ return 'зачем' if after and after[0] in {'ты','вы','мне','тебе','нам','вам'} else 'почему'
 
 
 def _contextual_fallback(source,token,start,morph):
@@ -666,7 +750,8 @@ def _contextual_fallback(source,token,start,morph):
   if replacement:return replacement
  # Directional and interrogative particles use the same semantic class
  # across softened and original spellings of the detected root.
- if word in {'хули','хуле'}:return 'зачем' if after in {'ты','вы','мне','тебе','нам','вам'} else 'почему'
+ question=_question_replacement(word,suffix,morph)
+ if question:return question
  if word in {'нихера','нифига'}:return 'ничего'
  if word in {'нахер','нахрен'}:return 'прочь' if before else 'к чёрту'
  if word in {'похер','похрен'}:return 'плевать' if after=='на' else 'всё равно'
@@ -714,10 +799,12 @@ def _contextual_fallback(source,token,start,morph):
  if word=='ебка' and before in {'будет','будут','начнется','начнётся','ожидается'}:
   if not re.search(r'\b(?:секс|постель|интим|партнер|партнёр)\w*\b',source,re.I):return 'жара'
  if word=='херовенько':return 'плоховато'
- if word in {'ебало','ебальник'}:
-  if before in {'ты','вы','слышь','эй'}:return 'наглец'
-  if re.search(r'\b(?:завали|закрой|запаяй|заткни)\b',prefix,re.I):return 'рот'
-  return 'лицо'
+ original_noun=_noun_form(token,morph)
+ if original_noun and original_noun[0]=='face':
+  face=_noun_intent(token,prefix,suffix,morph)
+  if face:
+   replacement=_noun_inflected(face,prefix,suffix,morph)
+   if replacement:return replacement
  if before in {'не','хватит','перестань','прекрати'} and re.fullmatch(r'п[ие]зд(?:и|ите|еть|ишь|ит)',word):
   return {'и':'ври','ите':'врите','еть':'врать','ишь':'врёшь','ит':'врёт'}[word[4:]]
  if word=='попизди' and (before=='ну' or after in {'мне','нам','тут'}):return 'рассказывай'
@@ -779,7 +866,7 @@ def _contextual_fallback(source,token,start,morph):
   if re.fullmatch(r'(?:на|по|от|за)?ху[ий]',word):
    return {'нахуй':'к чёрту','нахуи':'к чёрту','похуй':'всё равно','похуи':'всё равно',
            'хуй':'фиг','хуи':'фиг'}.get(word)
- if word in {'бля','блять'} or (word=='блядь' and (prefix.endswith(', ') or suffix.lstrip().startswith((',', '!','?')) or before==word or after==word or before in {'чё','че','что','ну','да'})):return 'блин'
+ if _is_blya_interjection(word,prefix,suffix,morph):return 'блин'
  if re.fullmatch(r'п[ие]зд(?:а|ец)',word):
   if after=='как':return 'капец'
   if before in {'мне','тебе','ему','ей','нам','вам','им','всем'}:return 'конец'
@@ -903,6 +990,10 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
    report('group_accepted',tokens=len(parts))
    return {'replacement':combined,'basis':'contextual_group'}
   return stopped('group_member_unresolved',tokens=len(parts))
+ if _partial_final_blya(original_token):
+  # A merged unknown prefix may be a perfectly valid word. A model must
+  # never silently replace the whole string if its boundary is unresolved.
+  return stopped('merged_interjection_boundary_unresolved')
  token=_clean_context_part(re.match(r'.+',original_token))
  clean_context=re.sub(r'[А-Яа-яЁёA-Za-z0-9]+',_clean_context_part,context)
  if not profanity_spans(token):return stopped('target_not_profane')
@@ -960,6 +1051,8 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
   attack=_attack_intent(source,model_token,fallback_start,morph)
   praise=_praise_form(model_token,prefix,morph)
   noun=_noun_intent(model_token,prefix,suffix,morph)
+  question=_question_replacement(model_token.casefold().replace('ё','е'),suffix,morph)
+  interjection=_is_blya_interjection(model_token.casefold().replace('ё','е'),prefix,suffix,morph)
   options=[]
   for attempt in range(2):
    if attempt==0:
@@ -992,6 +1085,14 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
      report('noun_agreement_repaired',attempt=attempt+1)
     if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+){0,2}',replacement) or profanity_spans(replacement):
      rejections.append('format_or_profanity')
+     continue
+    if interjection and replacement.casefold().replace('ё','е') not in {
+        'блин','капец','боже','е-мое','елки-палки','черт','вот же','ох','ай','ой','же'}:
+     rejections.append('interjection_semantic_class')
+     continue
+    if question and replacement.casefold().replace('ё','е') not in (
+        {'что','чего'} if question=='что' else {'почему','зачем','с чего'}):
+     rejections.append('question_semantic_class')
      continue
     if noun and (not _noun_matching(replacement,noun,morph) or _agreement_mismatch(prefix,replacement)):
      repaired=_repair_noun_candidate(replacement,noun,prefix,suffix,morph)

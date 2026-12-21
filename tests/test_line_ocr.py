@@ -33,6 +33,51 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_pronoun_visual_recheck_requires_two_independent_crop_reads(self):
+        from line_semantic import plan_edits
+        source=Image.new('RGB',(500,300),'white')
+        line=sample('но еблет теде',confidence=.80)
+        line['uncertain']=True
+        line['words'][-1]['confidence']=.82
+        good=[{'text':'тебе','confidence':.95}]
+        with patch('image_censor.tesseract_ocr',side_effect=[good,good]):
+            corrected=ocr._pronoun_visual_recheck(line,source)
+        self.assertEqual(corrected['words'][-1]['text'],'теде')
+        self.assertEqual(corrected['words'][-1]['normalized'],'тебе')
+        self.assertEqual(corrected['words'][-1]['contextual_correction'],'pronoun_visual_consensus')
+        self.assertEqual(plan_edits([corrected],allow_model=False)[0]['expected'],'но лицо тебе')
+        ambiguous=sample('но еблет теде',confidence=.80)
+        ambiguous['uncertain']=True
+        ambiguous['words'][-1]['confidence']=.82
+        with patch('image_censor.tesseract_ocr',side_effect=[good,[{'text':'теде','confidence':.96}]]):
+            ocr._pronoun_visual_recheck(ambiguous,source)
+        self.assertEqual(ambiguous['words'][-1]['normalized'],'теде')
+        self.assertNotIn('contextual_correction',ambiguous['words'][-1])
+
+    def test_colloquial_interrogative_uses_whole_word_and_preserves_hula(self):
+        line=sample('хуле ты мне сделаешь')
+        self.assertEqual([w['text'] for w in line['words'] if w['profane']],['хуле'])
+        fused=sample('хулеты мне скажешь',units('хуле ты мне скажешь'))
+        self.assertEqual([w['text'] for w in fused['words']],['хуле','ты','мне','скажешь'])
+        self.assertFalse(any(w['profane'] for w in sample('о хуле')['words']))
+        self.assertFalse(any(w['profane'] for w in sample('хулиган')['words']))
+
+    def test_fused_neutral_slang_with_uncertain_terminal_expletive(self):
+        for text,spaced in [('яфлексер длять','я флексер длять'),
+                            ('яфлексердлять','я флексер длять'),
+                            ('яфлексерблять','я флексер блять')]:
+            with self.subTest(text=text):
+                glyphs=[(ch,.6 if ch=='д' else confidence,box)
+                        for ch,confidence,box in units(spaced)]
+                result=sample(text,glyphs)
+                self.assertEqual([w['normalized'] for w in result['words']],['я','флексер','блять'])
+                self.assertEqual([w['profane'] for w in result['words']],[False,False,True])
+                self.assertTrue(all(w['geometry_complete'] for w in result['words']))
+        self.assertFalse(any(w['profane'] for w in sample('длить время')['words']))
+        self.assertFalse(any(w['profane'] for w in sample('длять время')['words']))
+        self.assertFalse(any(w['profane'] for w in sample('флексеры')['words']))
+        self.assertFalse(any(w['profane'] for w in sample('употреблять')['words']))
+
     def test_colored_terminal_requires_consensus_across_masks(self):
         source=Image.new('RGB',(500,300),'red')
         line=sample('YEБKM',confidence=.58)

@@ -12,7 +12,7 @@ import time
 import numpy as np
 from PIL import Image, ImageOps
 
-from line_ocr import recognize_lines, recognize_crop, normalize_profanity, LineOCRError, _known_word
+from line_ocr import recognize_lines, recognize_crop, normalize_profanity, LineOCRError, _known_word, _morphology
 from line_semantic import plan_edits, apply_line_edits
 from line_style import LinePlane, infer_style, render_span, expand_line_for_text, proportional_fallback_style
 from russian_profanity import is_profanity
@@ -134,6 +134,16 @@ def _verify_line(plane, proposed, plan, *, style=None, evidence=None):
     return False,reads
 
 
+def _only_proper_name(text):
+    """Dictionary membership alone cannot validate a low-confidence proper name."""
+    analyzer=_morphology()
+    if analyzer is None or not text.islower():
+        return False
+    known=[form for form in analyzer.parse(text) if form.is_known]
+    return bool(known) and all(any(tag in form.tag for tag in ('Name','Surn','Patr','Geox','Orgn'))
+                               for form in known)
+
+
 def _preserve_uncertain_words(line, plan, *, plane=None, style=None):
     """Keep ambiguous unaffected glyphs in their original pixels.
 
@@ -148,8 +158,10 @@ def _preserve_uncertain_words(line, plan, *, plane=None, style=None):
         return neutral
     preserved = [word for word in neutral
                  if not word.get('contextual_correction')
-                 and word.get('confidence',1)<.93 and not _known_word(str(word['text']))
-                 and len(_key(word['text']))>=3]
+                 and word.get('confidence',1)<.93 and len(_key(word['text']))>=3
+                 and (not _known_word(str(word['text']))
+                      or (line.get('uncertain') and word.get('confidence',1)<.90
+                          and _only_proper_name(str(word['text']))))]
     if not neutral or not line.get('uncertain') or plane is None:
         return preserved
     last = line['words'][-1]

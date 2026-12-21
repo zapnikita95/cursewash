@@ -19,7 +19,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
-from russian_profanity import is_profanity, normalize_token, profanity_spans
+from russian_profanity import is_profanity, normalize_token, profanity_spans, _HULA_PREPOSITIONS
 
 
 class LineOCRError(RuntimeError):
@@ -77,7 +77,11 @@ _ATTACHED_PREFIXES = {'на','по','до','за','под','с','в','об','о�
                       'не','ни',
                       'одно','дву','двух','три','трех','много','мало','само','полу','взаимо','обще',
                       'сверх','ультра','супер','гипер','анти','псевдо'}
-_SHORT_FUSED_TARGETS = {'бля','епт','епта','хер','хрен','лять'}
+_SHORT_FUSED_TARGETS = {'бля','епт','епта','хер','хрен','лять','хули','хуле','хуль'}
+# Reviewed conversational vocabulary missing from the morphological dictionary.
+_SLANG_NOUN = re.compile(r'флексер(?:а|у|ом|е|ы|ов|ам|ами|ах)?$',re.I)
+_FUSED_QUESTION_PRONOUN = re.compile(r'(ху(?:л{1,2}[ие]|ль))(я|ты|он|она|оно|мы|вы|они|мне|тебе|нам|вам)$',re.I)
+_TRAILING_INTERJECTION = re.compile(r'([бд]ля(?:ть|дь)|бля)$',re.I)
 _GEOGRAPHIC_NOUNS = {'заповедник','район','область','округ','край','город','парк','село',
                      'поселок','волость','уезд','залив','остров','архипелаг','полуостров',
                      'водохранилище','заказник','регион','кантон','провинция','губерния',
@@ -120,7 +124,7 @@ def _morphology():
 @lru_cache(maxsize=8192)
 def _known_word(text):
     analyzer = _morphology()
-    return bool(analyzer and analyzer.word_is_known(text.casefold()))
+    return bool(_SLANG_NOUN.fullmatch(text) or (analyzer and analyzer.word_is_known(text.casefold())))
 
 
 def _model_root() -> Path:
@@ -473,6 +477,37 @@ def _split_fused(text, start, end, chars):
                 for match in _WORD.finditer(text)
                 if match.end() <= start or match.start() >= end):
             return [(start,seam),(seam,end)]
+    # A complete question particle can be glued to a following pronoun.
+    question=_FUSED_QUESTION_PRONOUN.fullmatch(source)
+    if complete and question:
+        seam=start+question.end(1)
+        if _gap_at(chars,seam)>=.08:
+            return [(start,seam),(seam,end)]
+    # Preserve complete neutral words before a separately aligned terminal
+    # expletive, including recognized slang absent from the formal dictionary.
+    tail=_TRAILING_INTERJECTION.search(source)
+    if complete and tail and tail.start()>0 and not re.search(r'[А-Яа-яЁё]',text[end:]):
+        seam=start+tail.start()
+        pieces=_neutral_parts(source[:tail.start()])
+        first=next((c for c in chars if c['start']==seam),None)
+        alias=tail.group().casefold().startswith('д')
+        if (pieces and _gap_at(chars,seam)>=.08 and
+                (not alias or (first and first['confidence']<.85))):
+            spans=[]
+            offset=start
+            for part in pieces:
+                spans.append((offset,offset+len(part)))
+                offset+=len(part)
+            return [*spans,(seam,end)]
+    # A personal pronoun followed by a recognized colloquial noun can lose
+    # its space. Preserve lexical units using source glyph separation.
+    if complete and not is_profanity(_canonical_word(source)):
+        pronoun=re.match(r'^(?:они|она|оно|мы|вы|ты|он|я)',source,re.I)
+        if pronoun:
+            seam=pronoun.end()
+            noun=source[seam:]
+            if _SLANG_NOUN.fullmatch(noun) and _gap_at(chars,start+seam)>=.14:
+                return [(start,start+seam),(start+seam,end)]
     whole_profane=is_profanity(_canonical_word(source))
     if not whole_profane:
         # A standalone interjection may be recognized only as an exact word
@@ -572,9 +607,18 @@ def _word(text, start, end, chars, line_box, sole=False):
     normalized = _canonical_word(source)
     conf = sum(ch['confidence'] for ch in subset)/len(subset) if subset else 0.
     geometry = complete or (sole and box is not None)
-    return {'text': source, 'start': start, 'end': end, 'box': box,
+    result={'text': source, 'start': start, 'end': end, 'box': box,
             'confidence': conf, 'profane': is_profanity(normalized),
             'normalized': normalized, 'geometry_complete': bool(geometry)}
+    # In cursive, OCR can substitute д for б in a final discourse marker.
+    # Require uncertain source glyph evidence and a complete aligned token.
+    if (complete and normalized in {'длять','длядь'} and not _known_word(source)
+            and subset and subset[0]['confidence']<.85
+            and not re.search(r'[А-Яа-яЁё]',text[end:])):
+        result['normalized']='б'+normalized[1:]
+        result['profane']=True
+        result['contextual_correction']='interjection_visual_initial'
+    return result
 
 
 def _can_join(first, second, separator):
@@ -716,6 +760,12 @@ def _words(text, chars, line_box, alternate_text=None):
             if form and form[0]=='insult':
                 word['normalized']=match.group(1).casefold()+' и'
                 word['contextual_correction']='pronoun_particle'
+    for index in range(1,len(merged)):
+        previous,word=merged[index-1:index+1]
+        if (word['normalized']=='хуле' and previous['normalized'] in _HULA_PREPOSITIONS
+                and text[previous['end']:word['start']].isspace()):
+            word['profane']=False
+            word['contextual_exception']='hula_noun'
     for word,following in zip(merged,merged[1:]):
         if _geographic_title(word,following,text[word['end']:following['start']]):
             word['profane']=False
@@ -1354,8 +1404,50 @@ def _colored_terminal_recheck(line, source):
     return result
 
 
+def _pronoun_visual_recheck(line,source):
+    """Confirm a cursive б/д confusion independently before redrawing a pronoun."""
+    from PIL import Image,ImageOps
+    import numpy as np
+    from image_censor import tesseract_ocr
+    if not line.get('uncertain') or not any(w['profane'] for w in line['words']):
+        return line
+    aliases={'теде':'тебе','тедя':'тебя','седе':'себе','седя':'себя'}
+    for word in line['words']:
+        raw=word['text'].casefold()
+        target=aliases.get(raw)
+        if (not target or word['profane'] or word['confidence']>=.92
+                or not word['geometry_complete'] or not word.get('box')):
+            continue
+        l,t,r,b=word['box']
+        pad=max(3,round((b-t)*.14))
+        region=(max(0,l-pad),max(0,t-pad),min(source.width,r+pad),min(source.height,b+pad))
+        if region[2]<=region[0] or region[3]<=region[1]:
+            continue
+        gray=np.asarray(source.crop(region).convert('L'))
+        if gray.size==0 or gray.max()<220:
+            continue
+        confirmed=[]
+        try:
+            for threshold in (200,220):
+                mask=np.where(gray>=threshold,0,255).astype(np.uint8)
+                crop=ImageOps.expand(Image.fromarray(mask).convert('RGB'),border=8,fill='white')
+                hits=tesseract_ocr(crop,psm='7',include_glyphs=False)
+                if (len(hits)==1 and hits[0]['text'].casefold()==target
+                        and hits[0].get('confidence',0)>=.78):
+                    confirmed.append(hits[0]['confidence'])
+        except Exception as exc:
+            _LOG.info('Optional pronoun crop recheck failed: %s',type(exc).__name__)
+            continue
+        if len(confirmed)==2:
+            word['normalized']=target
+            word['contextual_correction']='pronoun_visual_consensus'
+            word['correction_confidence']=min(confirmed)
+    return line
+
+
 def _color_recheck_lines(lines, source):
-    return [_colored_terminal_recheck(_colored_seam_recheck(_color_line_recheck(line, source), source),source)
+    return [_pronoun_visual_recheck(_colored_terminal_recheck(
+            _colored_seam_recheck(_color_line_recheck(line, source),source),source),source)
             for line in lines]
 
 

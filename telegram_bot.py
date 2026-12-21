@@ -14,7 +14,7 @@ STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 30
+PACK_PROCESSING_VERSION = 31
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')

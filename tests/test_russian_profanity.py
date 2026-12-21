@@ -3,6 +3,19 @@ from russian_profanity import find_profanity, is_profanity, profanity_spans
 
 
 class RussianProfanityTests(unittest.TestCase):
+    def test_colloquial_interrogatives_and_neutral_hula(self):
+        for word in ('хуле','хули','хуль','хулле','хулли','хулё','хулe'):
+            with self.subTest(word=word):
+                self.assertTrue(is_profanity(word))
+                self.assertEqual(find_profanity(word),[word])
+                self.assertEqual(profanity_spans(word),[(0,len(word))])
+        for phrase in ('хула','хулить','хулиган','о хуле','к хуле','при хуле','флексер'):
+            with self.subTest(phrase=phrase):
+                self.assertFalse(is_profanity(phrase))
+                self.assertEqual(find_profanity(phrase),[])
+                self.assertEqual(profanity_spans(phrase),[])
+        self.assertEqual(find_profanity('К хуле, блять, прибегли'),['блять'])
+
     def test_new_verbal_and_vowel_variants(self):
         for word in ('уебешь','уебете','хуею','охуеваю','долбаёбы','гавно','трахнуть','потрахнул'):
             self.assertTrue(is_profanity(word),word)

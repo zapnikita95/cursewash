@@ -17,6 +17,58 @@ def line(text, aliases=None):
 
 
 class LineSemanticTests(unittest.TestCase):
+    def test_face_noun_preserves_anatomical_meaning_and_grammatical_role(self):
+        cases = (
+            ('Но еблет тебе разгрызу', 'Но лицо тебе разгрызу'),
+            ('Разобью тебе еблет', 'Разобью тебе лицо'),
+            ('У него нет еблета', 'У него нет лица'),
+            ('По еблету', 'По лицу'),
+            ('С ебальником', 'С лицом'),
+            ('По ебалу', 'По лицу'),
+            ('С ебала', 'С лица'),
+            ('Ты еблет', 'Ты наглец'),
+        )
+        for original,expected in cases:
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+
+    def test_colloquial_interrogative_uses_missing_object_or_reason(self):
+        for original,expected in (
+                ('хуле ты мне сделаешь','что ты мне сделаешь'),
+                ('хули ты мне сделаешь','что ты мне сделаешь'),
+                ('хулле ты мне сделаешь','что ты мне сделаешь'),
+                ('хуль тебе нужно','что тебе нужно'),
+                ('хули ты сделал это','зачем ты сделал это'),
+                ('хуле ты пришёл','зачем ты пришёл')):
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+
+    def test_terminal_marker_preserves_slang_even_in_merged_ocr(self):
+        for original in ('я флексер блять','я флексер блядь','яфлексерблять',
+                         'я флексерблять','я стримерблять'):
+            with self.subTest(original=original):
+                expected='я стример блин' if 'стример' in original else 'я флексер блин'
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+        result=plan_edits([line('хуле ты мне сделаешь'),line('я флексер длять',{'длять':'блять'})],allow_model=False)
+        self.assertEqual([r['expected'] for r in result],['что ты мне сделаешь','я флексер блин'])
+
+    def test_unresolved_merged_marker_cannot_replace_unknown_clean_prefix(self):
+        calls=[]
+        original='я абракадабраслэнгблять'
+        def runner(*args,**kwargs):
+            calls.append(args)
+            return {'text':'{"1":"запутаюсь"}'}
+        result=plan_edits([line(original)],runner=runner)[0]
+        self.assertTrue(result['unresolved'])
+        self.assertEqual(result['expected'],original)
+        self.assertFalse(calls)
+
     def test_contextual_morphology_and_idioms(self):
         for original,expected in (
                 ('Я хуею','Я в шоке'),('Мы хуеем','Мы в шоке'),

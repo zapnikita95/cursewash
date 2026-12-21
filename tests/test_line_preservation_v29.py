@@ -38,6 +38,16 @@ def fixture():
 
 
 class UncertainArtworkPreservationTests(unittest.TestCase):
+    def test_lowercase_proper_name_read_does_not_authorize_rewriting_clean_text(self):
+        word={'text':'теде','start':9,'end':13,'confidence':.839,'profane':False}
+        line={'text':'но еблет теде','words':[word],'uncertain':True}
+        plan={'edits':[{'start':3,'end':8,'replacement':'лицо'}]}
+        self.assertEqual(pipeline._preserve_uncertain_words(line,plan),[word])
+        clean=dict(word,text='тебе')
+        self.assertEqual(pipeline._preserve_uncertain_words(dict(line,words=[clean]),plan),[])
+        confirmed=dict(word,normalized='тебе',contextual_correction='pronoun_visual_consensus')
+        self.assertEqual(pipeline._preserve_uncertain_words(dict(line,words=[confirmed]),plan),[])
+
     def test_isolated_weak_trailing_glyph_is_preserved(self):
         source,plane,style,plan,tail=fixture()
         self.assertEqual(pipeline._preserve_uncertain_words(plane.line,plan,plane=plane),[tail])

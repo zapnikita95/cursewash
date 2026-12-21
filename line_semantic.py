@@ -13,6 +13,7 @@ from censor_rewrite import _known_checker, _morph, run_local_model, validate_dra
 from rewrite_policy import (
     _approved_fallback, _case_like, guarded_model_replacement, trusted_replacement,
     _noun_intent, _noun_inflected, _attack_intent, _attack_fallback,
+    _is_blya_interjection, _partial_final_blya, _split_merged_token,
 )
 from russian_profanity import profanity_spans
 
@@ -72,11 +73,20 @@ def _canonical_text(line):
             prefix = ' '
         original = text[start:end]
         canonical = original
-        if not word.get('profane') and word.get('contextual_correction')=='pronoun_particle':
+        if not word.get('profane') and word.get('contextual_correction') in {'pronoun_particle','pronoun_visual_consensus'}:
             canonical=_case_like(str(word['normalized']),original)
+        if not word.get('profane') and re.search(r'[A-Za-z]',original) and re.search(r'[А-Яа-яЁё]',original):
+            # Only the semantic transcript is normalized; the renderer keeps
+            # the original unedited glyphs and their coordinates.
+            normalized=str(word.get('normalized') or '')
+            from line_ocr import _OCR_VISUAL, _known_word
+            if (normalized and re.fullmatch(r'[А-Яа-яЁё]+',normalized) and
+                    original.casefold().translate(_OCR_VISUAL)==normalized.casefold() and _known_word(normalized)):
+                canonical=_case_like(normalized,original)
         if word.get('profane'):
             canonical = str(word.get('normalized') or original)
-            if re.fullmatch(r'[А-Яа-яЁё]+',original) and profanity_spans(original):
+            if (not word.get('contextual_correction') and re.fullmatch(r'[А-Яа-яЁё]+',original)
+                    and profanity_spans(original)):
                 canonical=original
             if not profanity_spans(canonical):
                 canonical=original
@@ -125,6 +135,18 @@ def _known_contextual(local, full, target, local_start, full_start):
     if re.fullmatch(r'\s*пизда[!?….,]*\s*',local,re.I):
         return {'replacement':_case_like('блин',target),'basis':'contextual_fallback'}
     morph = _morph()
+    # Prefer the line's own complete nominal predicate (e.g. «я флексер»)
+    # to an unrelated following line when distinguishing a filler from a noun.
+    if _is_blya_interjection(target.casefold().replace('ё','е'),local[:local_start],local[local_start+len(target):],morph):
+        replacement=_approved_fallback(local,target,local_start,morph)
+        if replacement and _clean_choice(target,replacement):
+            return {'replacement':_case_like(replacement,target),'basis':'contextual_fallback'}
+    if _partial_final_blya(target):
+        if _split_merged_token(target,morph):
+            # The existing merged-token resolver is responsible for preserving
+            # each clean source word; no model is needed for a terminal filler.
+            return guarded_model_replacement(full,target,proposer=lambda *args: {'candidates':[]},allow_fallback=True)
+        return None
     # Full sentences can span lines.  Try the whole caption before treating a
     # single word on its own as an exclamation.
     contexts = [(full, full_start), (local, local_start)] if full != local else [(local, local_start)]
@@ -201,7 +223,7 @@ def apply_line_edits(line, edits):
     # For equal start positions replace the source word before inserting a
     # separator at its start, so offsets always refer to the unchanged OCR.
     corrections=[{'start':w['start'],'end':w['end'],'replacement':_case_like(w['normalized'],w['text'])} for w in words
-                 if edits and w.get('contextual_correction')=='pronoun_particle' and not any(e['start']<w['end'] and e['end']>w['start'] for e in edits)]
+                 if edits and w.get('contextual_correction') in {'pronoun_particle','pronoun_visual_consensus'} and not any(e['start']<w['end'] and e['end']>w['start'] for e in edits)]
     for edit in sorted([*edits, *insertions,*corrections], key=lambda item: (item['start'], item['end']), reverse=True):
         text = text[:edit['start']] + edit['replacement'] + text[edit['end']:]
     return text
@@ -332,7 +354,10 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                 if isinstance(proposal_cache, dict):
                     proposal_cache[key] = choice
             else:
-                tasks.append(dict(target, id=str(len(tasks) + 1), line=i, context=context, key=key))
+                if _partial_final_blya(token):
+                    output[i]['unresolved'].append(target['word'])
+                else:
+                    tasks.append(dict(target, id=str(len(tasks) + 1), line=i, context=context, key=key))
 
     for base in range(0, len(tasks), 3):
         chunk = tasks[base:base + 3]
@@ -366,7 +391,8 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
 
     for i,result in enumerate(output):
         if (result['unresolved'] and allow_model and not lines[i].get('uncertain',False)
-                and len(canonical_lines[i])<180 and len(prepared[i][1])>=2):
+                and len(canonical_lines[i])<180 and len(prepared[i][1])>=2
+                and not any(_partial_final_blya(str(w.get('normalized') or w['text'])) for w in result['unresolved'])):
             key=('whole_line',canonical_lines[i],full[:500])
             cached=proposal_cache.get(key) if isinstance(proposal_cache,dict) else None
             try:

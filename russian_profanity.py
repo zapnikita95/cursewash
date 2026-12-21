@@ -75,13 +75,31 @@ def _safe_token(token: str) -> bool:
     return bool(_SAFE.fullmatch(token)) and next(_unambiguous_hits(token),None) is None
 
 
+_QUESTION_FORMS = re.compile(r'^хул{1,2}[ие]$|^хуль$')
+_HULA_PREPOSITIONS = {'о','об','обо','к','ко','по','при','в','во'}
+
+
+def _token_matches(text: str):
+    """Do not mark the noun хула in an explicit prepositional construction."""
+    previous=None
+    for match in _TOKEN.finditer(text):
+        token=normalize_token(match.group())
+        if (token=='хуле' and previous is not None
+                and normalize_token(previous.group()) in _HULA_PREPOSITIONS
+                and text[previous.end():match.start()].isspace()):
+            previous=match
+            continue
+        yield match
+        previous=match
+
+
 def is_profanity(text: str) -> bool:
     """Return whether any word in text matches known profanity heuristics."""
-    for match in _TOKEN.finditer(text):
+    for match in _token_matches(text):
         token = normalize_token(match.group())
         if _safe_token(token):
             continue
-        if _SHORT_YOB.fullmatch(token):
+        if _QUESTION_FORMS.fullmatch(token) or _SHORT_YOB.fullmatch(token):
             return True
         if any(pattern.fullmatch(token) for pattern,_ in _VULGAR_COMPOUNDS):
             return True
@@ -98,7 +116,7 @@ def is_profanity(text: str) -> bool:
 
 def find_profanity(text: str) -> list[str]:
     """Return matched surface forms in order (without altering the source)."""
-    return [match.group() for match in _TOKEN.finditer(text)
+    return [match.group() for match in _token_matches(text)
             if is_profanity(match.group())]
 
 
@@ -106,7 +124,7 @@ def find_profanity(text: str) -> list[str]:
 def profanity_spans(text: str):
     """Best-effort profanity spans, with offsets in the original OCR text."""
     spans=[]
-    for match in _TOKEN.finditer(text):
+    for match in _token_matches(text):
         token=match.group()
         normalized=normalize_token(token)
         if not is_profanity(token): continue
