@@ -1118,6 +1118,33 @@ def _specialized_style(plane,choices,cached,catalog):
     return ordered+[row for row in choices if (row[1],row[2]) not in used],kind,ink
 
 
+def _match_specialized_weight(layer, source):
+    """Match the visible stroke after final horizontal fitting."""
+    original=_ink_profile(source)
+    rendered=_ink_profile(layer)
+    data=tight(layer)
+    if original is None or rendered is None or data is None:
+        return layer,0.
+    error=original['radius']-rendered['radius']
+    height=data[0].shape[0]
+    if abs(error)<.55 or height<24:
+        return layer,0.
+    delta=float(np.clip(error*height/96.,-height*.025,height*.035))
+    changed=_adjust_weight(layer,delta)
+    profile=_ink_profile(changed)
+    if profile is None or abs(original['radius']-profile['radius'])>=abs(error)-.15:
+        return layer,0.
+    old_binary=(layer>110).astype(np.uint8)
+    new_binary=(changed>110).astype(np.uint8)
+    old_area=np.count_nonzero(old_binary)
+    new_area=np.count_nonzero(new_binary)
+    count,_=cv2.connectedComponents(old_binary,8)
+    next_count,_=cv2.connectedComponents(new_binary,8)
+    if not .75*old_area<=new_area<=1.40*old_area or next_count-1<.85*(count-1):
+        return layer,0.
+    return changed,delta
+
+
 def _brush_texture(layer,source_ink,text):
     """Add bounded irregularity to the new brush edge; no old glyph pixels copied."""
     if source_ink is None:
@@ -1865,6 +1892,9 @@ def render_span(plane, current, style, start, end, replacement):
     layer[y:y+target_h,x:x+target_w]=template
     if abs(weight_delta)>=1/6:
         layer=_adjust_weight(layer,weight_delta)
+    final_weight_delta=0.
+    if style.get('texture_kind','standard')!='standard':
+        layer,final_weight_delta=_match_specialized_weight(layer,core)
     if style.get('texture_kind')=='brush' and style['font'] in _BRUSH_FONTS:
         layer=_brush_texture(layer,style.get('ink_profile'),replacement)
     outline=np.zeros_like(layer)
@@ -1888,7 +1918,8 @@ def render_span(plane, current, style, start, end, replacement):
     evidence={key:style[key] for key in ('font','score','stretch','fill','stroke','outline','ranking','shear','layout','boldness')}
     evidence.update(box=changed,method='line_style_glyph_fit',width_ratio=round(target_w/max(1,natural),3),
                     whole_row=whole_row,fit_scale=round(fit_scale,3),rendered_stroke=stroke,
-                    weight_delta_px=round(weight_delta,3),weight_references=style.get('weight_references',0))
+                    weight_delta_px=round(weight_delta,3),weight_references=style.get('weight_references',0),
+                    final_weight_delta_px=round(final_weight_delta,3))
     evidence['texture_kind']=style.get('texture_kind','standard')
     evidence['plane_span']=[int(l),int(t),int(r),int(b)]
     actual_ink=tight(layer)

@@ -14,7 +14,7 @@ STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 29
+PACK_PROCESSING_VERSION = 30
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')
@@ -727,9 +727,15 @@ def main(resume_pack=None, *, dispatcher=None):
                     else:
                         progress.update('Обрабатываю надписи на видео. Оцениваю время…')
                 staged=Path(td)/'frames_censored.mp4'
-                censor_video_text(source,staged,progress=on_frames)
+                trace=new_rewrite_trace('video')
+                video_report=censor_video_text(source,staged,progress=on_frames)
+                trace({'stage':'video_text','outcome':'complete','elapsed_s':round(time.monotonic()-frame_started,3),
+                       'frames':video_report.get('frames'),'fps':video_report.get('fps'),
+                       'ocr_frames':video_report.get('ocr_frames',{})})
                 progress.update('Обрабатываю звук…')
+                audio_started=time.monotonic()
                 censor_audio(staged, out, model=model, progress=on_audio)
+                trace({'stage':'video_audio','outcome':'complete','elapsed_s':round(time.monotonic()-audio_started,3)})
             else:
                 progress.update('Обрабатываю звук…')
                 censor_audio(source, out, model=model, progress=on_audio)

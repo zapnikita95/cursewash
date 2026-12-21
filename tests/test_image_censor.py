@@ -28,6 +28,38 @@ class ImageCensorTests(unittest.TestCase):
             self.assertEqual([x['text'] for x in result['censored']], ['блять'])
             self.assertEqual(result['recognized'], ['блять', 'привет'])
 
+    def test_large_blur_suppresses_glyph_detail_at_every_scale(self):
+        import numpy as np
+        for scale in (1, 3, 8):
+            with self.subTest(scale=scale):
+                image=Image.new('RGBA',(100*scale,40*scale),(0,0,0,0))
+                draw=ImageDraw.Draw(image)
+                for x in range(10,90,4):
+                    draw.rectangle((x*scale,8*scale,(x+1)*scale,30*scale),fill=(0,220,255,255))
+                before=image.copy()
+                result=blur_detected(image,{'text':'пиздец','x':10*scale,'y':8*scale,
+                    'width':80*scale,'height':22*scale})
+                l,t,r,b=result['box']
+                source=np.asarray(before.crop((l,t,r,b)))[:,:,3].astype(float)
+                blurred=np.asarray(image.crop((l,t,r,b)))[:,:,3].astype(float)
+                self.assertLess(float(blurred.std()),float(source.std())*.25)
+                self.assertEqual(image.crop((0,0,l,image.height)).tobytes(),
+                                 before.crop((0,0,l,image.height)).tobytes())
+                self.assertEqual(image.crop((r,0,image.width,image.height)).tobytes(),
+                                 before.crop((r,0,image.width,image.height)).tobytes())
+
+    def test_text_only_tesseract_does_not_run_second_glyph_process(self):
+        from types import SimpleNamespace
+        from image_censor import tesseract_ocr
+        table=("level\tleft\ttop\twidth\theight\tconf\ttext\n"
+               "5\t10\t5\t40\t20\t98\tслово\n").encode('utf-8')
+        with patch('pathlib.Path.is_file',return_value=True), \
+             patch('image_censor.subprocess.run',return_value=SimpleNamespace(stdout=table)) as process:
+            words=tesseract_ocr(Image.new('RGB',(90,40),'white'),include_glyphs=False)
+        self.assertEqual(process.call_count,1)
+        self.assertEqual(words[0]['text'],'слово')
+        self.assertNotIn('glyphs',words[0])
+
     def test_narrow_inserted_letter_correction(self):
         corrected = _correct_tesseract_word({'text':'едбаный','glyphs':[{'left':0}]})
         self.assertEqual(corrected['text'],'ебаный')

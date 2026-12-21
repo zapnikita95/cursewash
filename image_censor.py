@@ -43,7 +43,7 @@ def easy_ocr(image: Image.Image) -> list[dict]:
     return words
 
 
-def tesseract_ocr(image: Image.Image, psm: str = '11', *, glyphs_if_profanity: bool = False, tessdata_dir=None) -> list[dict]:
+def tesseract_ocr(image: Image.Image, psm: str = '11', *, glyphs_if_profanity: bool = False, tessdata_dir=None, include_glyphs: bool = True) -> list[dict]:
     """Use the locally installed Tesseract, returning source-image coordinates."""
     root = Path(__file__).parent / 'ocr-tools' / 'tesseract'
     bundled = root / 'tesseract.exe'
@@ -66,7 +66,7 @@ def tesseract_ocr(image: Image.Image, psm: str = '11', *, glyphs_if_profanity: b
              for row in rows if row.get('level') == '5' and row.get('text', '').strip()]
     # For broad fallback scans, most regions contain no match. Avoid a second
     # Tesseract process until word recognition actually needs glyph locations.
-    if glyphs_if_profanity and not any(is_profanity(word['text']) for word in words):
+    if not include_glyphs or (glyphs_if_profanity and not any(is_profanity(word['text']) for word in words)):
         return words
     # Box output gives individual glyph locations when OCR can separate them.
     box_result = subprocess.run(
@@ -125,6 +125,21 @@ def _tighten_raw_line_word(image: Image.Image, word: dict) -> dict:
 def _accurate_tesseract_dir():
     location=Path(os.environ.get('CURSEWASH_TESSDATA_BEST') or (Path(__file__).parent/'ocr-tools'/'tessdata-best'))
     return location if (location/'rus.traineddata').is_file() else None
+
+
+def _obscure_patch(patch: Image.Image, letter_width: float, *, short: bool = False) -> Image.Image:
+    """Suppress glyph detail at any text scale while retaining coarse colour."""
+    if short:
+        small_size=(1,min(2,patch.height))
+    else:
+        # Fixed 14-pixel blocks leave the interior letter shapes readable
+        # on large captions. A cell should cover multiple glyph strokes
+        # and a substantial fraction of their height, even after upscaling.
+        cell=max(14.,patch.height*.9,letter_width*1.7)
+        small_size=(max(1,int(patch.width//cell)),max(1,int(patch.height//cell)))
+    small=patch.resize(small_size,Image.Resampling.BOX)
+    radius=max(3.,patch.height*.06)
+    return small.resize(patch.size,Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=radius))
 
 
 def blur_detected(image: Image.Image, word: dict):
@@ -188,9 +203,7 @@ def blur_detected(image: Image.Image, word: dict):
         left=max(0,int(left));right=min(image.width,int(right))
         if left>=right or top>=bottom:continue
         patch=image.crop((left,top,right,bottom))
-        small_size=(1, min(2,patch.height)) if short else (max(1,patch.width//14),max(1,patch.height//14))
-        small=patch.resize(small_size,Image.Resampling.BOX)
-        blurred=small.resize(patch.size,Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=3))
+        blurred=_obscure_patch(patch,w/max(1,len(text)),short=short)
         image.paste(blurred,(left,top))
         boxes.append([left,top,right,bottom])
     if not boxes:return None

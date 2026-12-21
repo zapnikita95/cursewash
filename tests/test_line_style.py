@@ -35,6 +35,21 @@ def caption():
 
 
 class LineStyleTests(unittest.TestCase):
+    def test_specialized_weight_matches_visible_strokes_after_fitting(self):
+        from line_style import _ink_profile, _match_specialized_weight
+
+        source=np.zeros((100,180),np.uint8)
+        layer=source.copy()
+        for x in (20,70,120):
+            source[10:90,x:x+12]=255
+            layer[10:90,x:x+9]=255
+        before=abs(_ink_profile(source)['radius']-_ink_profile(layer)['radius'])
+        improved,delta=_match_specialized_weight(layer,source)
+        after=abs(_ink_profile(source)['radius']-_ink_profile(improved)['radius'])
+        self.assertGreater(delta,0)
+        self.assertLess(after,before)
+        self.assertEqual(cv2.connectedComponents((improved>110).astype(np.uint8))[0],4)
+
     def test_handwritten_side_art_is_excluded_without_dropping_terminal_glyph(self):
         from types import SimpleNamespace
         from line_style import _side_art_bounds
