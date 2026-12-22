@@ -1,0 +1,56 @@
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from line_image_pipeline import _recover_occluded_caption, _occluded_blur
+
+
+class OcclusionRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.image = Image.new('RGBA', (340, 200), '#ad7e2a')
+        self.left = {'text': 'ЯВПИ', 'box': [5, 5, 185, 65], 'confidence': .94,
+                     'chars': [
+                         {'start': i, 'box': [5 + i * 45, 5, 50 + i * 45, 65]}
+                         for i in range(4)]}
+        self.right = {'text': 'ДЕ', 'box': [212, 7, 330, 67], 'confidence': .92}
+
+    def test_fragmented_caption_requires_two_compatible_readings(self):
+        with patch('line_image_pipeline.recognize_crop',
+                   side_effect=[('ЯВПИЗДЕ', .91), ('ЯВПИЗЛЕ', .86)]):
+            recovered = _recover_occluded_caption([self.left, self.right], self.image)
+        row = next(item for item in recovered if item.get('occluded_fragment'))
+        self.assertEqual(row['words'][0]['text'], 'пизде')
+        self.assertEqual(row['words'][0]['obscene_phrase']['replacement'], 'беде')
+        self.assertFalse(row['words'][0]['geometry_complete'])
+        self.assertEqual(row['box'][0], 95)
+
+    def test_unrelated_or_disagreeing_fragments_are_not_censored(self):
+        with patch('line_image_pipeline.recognize_crop',
+                   side_effect=[('ЯВПИЗДЕ', .91), ('ЯВПИРАТЕ', .89)]):
+            self.assertEqual(_recover_occluded_caption([self.left, self.right], self.image),
+                             [self.left, self.right])
+        other = dict(self.right, box=[212, 100, 330, 160])
+        with patch('line_image_pipeline.recognize_crop') as reader:
+            self.assertEqual(_recover_occluded_caption([self.left, other], self.image), [self.left, other])
+            reader.assert_not_called()
+
+    def test_fallback_preserves_foreground_contour_and_unaffected_pixels(self):
+        draw = ImageDraw.Draw(self.image)
+        draw.rectangle((105, 12, 326, 46), fill='#fff0a0')
+        draw.ellipse((145, 22, 225, 133), fill='#dedede')
+        draw.ellipse((168, 54, 199, 98), fill='#101010')
+        before = np.asarray(self.image).copy()
+        word = {'text': 'пизде', 'box': [95, 5, 330, 67]}
+        result = _occluded_blur(self.image, word)
+        after = np.asarray(self.image)
+        self.assertTrue(result['foreground_preserved'])
+        np.testing.assert_array_equal(before[36:60, 170:195], after[36:60, 170:195])
+        np.testing.assert_array_equal(before[:, :95], after[:, :95])
+        np.testing.assert_array_equal(before[67:], after[67:])
+        self.assertFalse(np.array_equal(before[15:42, 105:140], after[15:42, 105:140]))
+
+
+if __name__ == '__main__':
+    unittest.main()

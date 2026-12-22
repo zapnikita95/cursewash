@@ -1,8 +1,34 @@
 import unittest
-from russian_profanity import find_profanity, is_profanity, profanity_spans
+from russian_profanity import find_profanity, is_profanity, profanity_spans, use_profanity_level
 
 
 class RussianProfanityTests(unittest.TestCase):
+    def test_elongated_vulgar_root(self):
+        for word in ('ЕБААААААТЬ','ебааать','ЕБАТЬ'):
+            self.assertEqual(profanity_spans(word),[(0,len(word))])
+        for word in ('хлебааать','небесааа','зебра'):
+            self.assertFalse(is_profanity(word))
+
+    def test_optional_rough_words_and_thread_isolation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        barrier=threading.Barrier(2)
+        def detect(level):
+            with use_profanity_level(level):
+                barrier.wait(timeout=5)
+                return [is_profanity(word) for word in ('срать','CPАТЬ','насрать','жопа','задница','сразу','страх','хуй')]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            normal=pool.submit(detect,'standard')
+            extended=pool.submit(detect,'extended')
+            self.assertEqual(normal.result(),[False]*7+[True])
+            self.assertEqual(extended.result(),[True]*5+[False,False,True])
+        self.assertFalse(is_profanity('срать'))
+        with use_profanity_level('extended'):
+            for word in ('дерьмо','срань','сраный','срач','сраные'):
+                self.assertTrue(is_profanity(word),word)
+            for word in ('срасти','сразу','Дермофития','сращение'):
+                self.assertFalse(is_profanity(word),word)
+
     def test_colloquial_interrogatives_and_neutral_hula(self):
         for word in ('хуле','хули','хуль','хулле','хулли','хулё','хулe'):
             with self.subTest(word=word):

@@ -21,6 +21,8 @@ from russian_profanity import profanity_spans
 # These are standalone speech acts, not literal actions.  Their meaning spans
 # the complete utterance, so retaining the surrounding words would be wrong.
 _EXCLAMATIONS = (
+    (re.compile(r'\s*[её]ба+ть\s+мой\s+рот(?:\s+наху[йи])?\s*[!?….,]*\s*', re.I),
+     'Ничего себе'),
     (re.compile(r'\s*в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]бать\s*[!?….,]*\s*', re.I),
      'Да что ж такое'),
     (re.compile(r'\s*[её]бать\s+копать\s*[!?….,]*\s*', re.I), 'Вот это да'),
@@ -48,6 +50,9 @@ def _cache_miss(proposal_cache,key):
 
 
 _EMBEDDED_IDIOMS=(
+    (re.compile(r'(?<!\w)нах(?:уй|уи|уя|ер|рен)\s+(?:надо|нужно)(?=\s*[!?….,;]*\s*$)',re.I),'зачем это нужно'),
+    (re.compile(r'(?<!\w)я\s+ху[йи]\s+знает(?!\w)',re.I),'я не знаю'),
+    (re.compile(r'(?<!\w)ху[йи]\s+знает(?!\w)',re.I),'кто знает'),
     (re.compile(r'(?<!\w)с\s*хуя\s*л[иь](?!\w)',re.I),'с какой стати'),
     (re.compile(r'(?<!\w)в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]б(?:ать|ись)(?!\w)',re.I),'ё-моё'),
     (re.compile(r'(?<!\w)[её]бать\s+копать(?!\w)',re.I),'вот это да'),
@@ -57,6 +62,8 @@ _EMBEDDED_IDIOMS=(
 
 _CROSS_MOUTH_LEFT=re.compile(r'(?<!\w)в\s+рот(?:\s+(?:его|её|ее|их|тебя|меня))?\s*$',re.I)
 _CROSS_MOUTH_RIGHT=re.compile(r'^\s*[её]б(?:ать|ись)(?!\w)(?=[!?….,\s]*$)',re.I)
+_CROSS_SURPRISE_LEFT=re.compile(r'^\s*[её]ба+ть\s+мой\s*$',re.I)
+_CROSS_SURPRISE_RIGHT=re.compile(r'^\s*рот\s+наху[йи][!?….,\s]*$',re.I)
 _CONTACT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s+об\s+хуй(?!\w)',re.I)
 _CONTACT_LEFT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s*$',re.I)
 _CONTACT_RIGHT=re.compile(r'^\s*об\s+(?P<contact>хуй)(?!\w)',re.I)
@@ -113,6 +120,19 @@ def mark_cross_line_idioms(lines):
     An existing obscene-phrase span wins; unrelated rows are never joined.
     """
     for left,right in zip(lines,lines[1:]):
+        # A top/bottom meme caption may deliberately surround the subject.
+        # Join only the complete, distinctive exclamation on two verified rows.
+        if (_CROSS_SURPRISE_LEFT.fullmatch(left['text']) and _CROSS_SURPRISE_RIGHT.fullmatch(right['text'])
+                and all(not row.get('uncertain') and row.get('confidence',0)>=.78 for row in (left,right))):
+            specs=((left,0,len(left['text'].rstrip()),'да как такое'),
+                   (right,0,len(right['text'].rstrip('!?…., ')),'возможно'))
+            selected=[_span_words(row,start,end) for row,start,end,_ in specs]
+            if all(selected) and all(any(word.get('profane') for word in words) for words in selected):
+                for (_,start,end,replacement),words in zip(specs,selected):
+                    for word in words:
+                        word['profane']=True
+                        word['obscene_phrase']={'start':start,'end':end,'replacement':replacement,'basis':'contextual_cross_line_exclamation'}
+            continue
         degree=bool(_DEGREE_LEFT.search(left['text']) and _DEGREE_RIGHT.match(right['text']))
         if not _adjacent_rows(left,right,degree=degree):continue
         first=_CROSS_MOUTH_LEFT.search(left['text'])

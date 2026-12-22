@@ -8,13 +8,14 @@ import telebot, win32crypt
 from telebot import types
 from image_censor import censor_image
 from cursebeep import censor_audio, MODEL
+from russian_profanity import profanity_level, use_profanity_level
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 33
+PACK_PROCESSING_VERSION = 34
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')
@@ -123,7 +124,16 @@ def log_problem(stage, error):
     seen=set()
     names=[]
     while error is not None and id(error) not in seen and len(names)<5:
-        seen.add(id(error));names.append(type(error).__name__)
+        seen.add(id(error))
+        tb=error.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb=tb.tb_next
+        location=''
+        if tb is not None:
+            frame=tb.tb_frame
+            filename=Path(frame.f_code.co_filename).name
+            location=f' ({filename}:{tb.tb_lineno}/{frame.f_code.co_name})'
+        names.append(type(error).__name__+location)
         error=error.__cause__
     print(stage + ' error: ' + ' <- '.join(names), flush=True)
 
@@ -494,11 +504,17 @@ def main(resume_pack=None, *, dispatcher=None):
         value = settings(load_state(), user_id).get('censor_mode', 'rewrite')
         return value if value in ('rewrite', 'blur') else 'rewrite'
 
-    def censor_mode_keyboard(selected):
+    def censor_mode_keyboard(selected, level='standard'):
         options = types.InlineKeyboardMarkup()
         options.row(types.InlineKeyboardButton(('✅ ' if selected == 'rewrite' else '') + 'Замена слов', callback_data='censor_mode_rewrite'),
                     types.InlineKeyboardButton(('✅ ' if selected == 'blur' else '') + 'Размытие', callback_data='censor_mode_blur'))
+        for value in ('standard', 'extended'):
+            options.row(types.InlineKeyboardButton(('✅ ' if level == value else '') + level_label(value),
+                                                  callback_data='language_level_'+value))
         return options
+
+    def level_label(value):
+        return 'Мат и грубая лексика' if value == 'extended' else 'Мат и основные оскорбления'
 
     def family_filter_keyboard(enabled):
         options = types.InlineKeyboardMarkup()
@@ -511,11 +527,8 @@ def main(resume_pack=None, *, dispatcher=None):
                 'При включении из копии пака исключаются распознанные непристойные картинки. '
                 'Проверка локальная. Перед отправкой детям посмотри готовый набор.')
 
-    def pack_choice_text(choices):
-        text_mode = 'замена слов' if choices['censor_mode'] == 'rewrite' else 'размытие надписей'
-        picture_mode = 'исключить непристойные' if choices['family_filter_enabled'] else 'оставить все'
-        return ('Как обработать стикерпак?\n\nНадписи: '+text_mode+'.\nКартинки: '+picture_mode+'.\n\n'
-                'Бот создаст отдельную копию набора.')
+    def pack_choice_text():
+        return 'Как обработать стикерпак?\n\nБот создаст отдельную копию набора.'
 
     def pack_choice_keyboard(choices):
         options = types.InlineKeyboardMarkup()
@@ -523,6 +536,9 @@ def main(resume_pack=None, *, dispatcher=None):
                     types.InlineKeyboardButton(('✅ ' if choices['censor_mode']=='blur' else '')+'Размытие', callback_data='pack_choice_blur'))
         options.row(types.InlineKeyboardButton(('✅ ' if not choices['family_filter_enabled'] else '')+'Оставить картинки', callback_data='pack_choice_keep'),
                     types.InlineKeyboardButton(('✅ ' if choices['family_filter_enabled'] else '')+'Исключить непристойные', callback_data='pack_choice_remove'))
+        for value in ('standard', 'extended'):
+            options.row(types.InlineKeyboardButton(('✅ ' if choices.get('profanity_level','standard')==value else '')+level_label(value),
+                                                  callback_data='pack_choice_'+value))
         options.row(types.InlineKeyboardButton('Обработать', callback_data='pack_choice_start'),
                     types.InlineKeyboardButton('Отмена', callback_data='pack_choice_cancel'))
         return options
@@ -603,10 +619,31 @@ def main(resume_pack=None, *, dispatcher=None):
                 bot.answer_callback_query(call.id)
                 return
             settings(state, call.from_user.id)['censor_mode'] = selected
+            level=profanity_level(settings(state, call.from_user.id).get('profanity_level'))
             save_state(state)
         bot.answer_callback_query(call.id, 'Настройка сохранена')
         bot.edit_message_text(censor_mode_text(selected), chat_id=msg.chat.id,
-                              message_id=msg.message_id, reply_markup=censor_mode_keyboard(selected))
+                              message_id=msg.message_id, reply_markup=censor_mode_keyboard(selected,level))
+
+    @bot.callback_query_handler(func=lambda call: call.data in ('language_level_standard','language_level_extended'))
+    @safe_callback
+    def select_language_level(call):
+        msg = call.message
+        if not msg or msg.chat.type != 'private' or not call.from_user or msg.chat.id != call.from_user.id:
+            bot.answer_callback_query(call.id)
+            return
+        selected = profanity_level(call.data.removeprefix('language_level_'))
+        with state_lock:
+            state = load_state()
+            if not isinstance(state.get('owner'),int):
+                bot.answer_callback_query(call.id)
+                return
+            settings(state, call.from_user.id)['profanity_level'] = selected
+            mode=censor_mode(call.from_user.id)
+            save_state(state)
+        bot.answer_callback_query(call.id, 'Настройка сохранена')
+        bot.edit_message_text(censor_mode_text(mode), chat_id=msg.chat.id, message_id=msg.message_id,
+                              reply_markup=censor_mode_keyboard(mode,selected))
 
     @bot.callback_query_handler(func=lambda call: call.data in ('family_filter_on', 'family_filter_off'))
     @safe_callback
@@ -738,7 +775,10 @@ def main(resume_pack=None, *, dispatcher=None):
             if missing:
                 bot.send_message(chat, REWRITE_PARTIAL)
             elif count == 0:
-                bot.send_message(chat, 'Надпись не найдена: проверьте, остались ли слова на стикере.')
+                message='Не нашёл слов для обработки. Проверь надпись на стикере.'
+                if profanity_level(preferences.get('profanity_level'))=='standard':
+                    message+=' Для грубых слов можно выбрать расширенный уровень в настройках.'
+                bot.send_message(chat,message)
 
     def animation_job(chat,file_id,size,suffix,progress,preferences):
         from video_sticker import censor_animation,make_rewrite_frame_censor
@@ -818,6 +858,7 @@ def main(resume_pack=None, *, dispatcher=None):
         user_id = msg.from_user.id
         use_cloud = preferences.get('cloud_vision_enabled') is True
         selected_mode = preferences.get('censor_mode','rewrite')
+        selected_level = profanity_level(preferences.get('profanity_level'))
         family_filter = preferences.get('family_filter_enabled') is True
         progress.update('Получаю состав стикерпака…')
         try:
@@ -846,7 +887,7 @@ def main(resume_pack=None, *, dispatcher=None):
         # namespace so no stale processed sticker or old set is reused.
         job = jobs / ('pack-' + source_name + ('-cloud' if use_cloud else '') + user_suffix
                       + '-v' + str(PACK_PROCESSING_VERSION) + ('-blur' if selected_mode == 'blur' else '')
-                      + ('-family' if family_filter else ''))
+                      + ('-family' if family_filter else '') + ('-extended' if selected_level=='extended' else ''))
         job.mkdir(exist_ok=True)
         if (job / 'release.hold').exists():
             raise PublicError('pack_wait')
@@ -854,7 +895,13 @@ def main(resume_pack=None, *, dispatcher=None):
         def save_manifest(data):
             tmp = job / 'manifest.tmp'
             tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf8')
-            os.replace(tmp,manifest_path)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp,manifest_path)
+                    break
+                except PermissionError:
+                    if attempt==3:raise
+                    time.sleep(.03*(2**attempt))
         def allocate_pack_name():
             # Never assume a generated slug is free: another user or an old
             # attempt may already own it. Do not remove any occupied set.
@@ -875,6 +922,7 @@ def main(resume_pack=None, *, dispatcher=None):
                     manifest.get('user_id') != user_id or
                     manifest.get('cloud_vision') != use_cloud or
                     manifest.get('censor_mode') != selected_mode or
+                    manifest.get('profanity_level','standard') != selected_level or
                     manifest.get('family_filter', False) != family_filter or
                     (family_filter and manifest.get('moderation_version') != MODERATION_VERSION)):
                 raise PublicError('pack_changed')
@@ -882,7 +930,7 @@ def main(resume_pack=None, *, dispatcher=None):
             name = allocate_pack_name()
             manifest = {'version': 1, 'processing_version': PACK_PROCESSING_VERSION,
                         'naming_version': 2, 'user_id': user_id, 'source': source_name,
-                        'inventory': ids, 'cloud_vision': use_cloud, 'censor_mode': selected_mode,
+                        'inventory': ids, 'cloud_vision': use_cloud, 'censor_mode': selected_mode, 'profanity_level': selected_level,
                         'name': name, 'status': 'processing', 'items': {}}
             if family_filter:
                 manifest.update(family_filter=True, moderation_version=MODERATION_VERSION)
@@ -1133,7 +1181,8 @@ def main(resume_pack=None, *, dispatcher=None):
                     if started is not None:started.set()
                     progress=Progress(bot,msg,sent=sent,initial_text=initial)
                     if queued:progress.update('Готовлю обработку…',force=True)
-                    fn(progress,preferences)
+                    with use_profanity_level(preferences.get('profanity_level')):
+                        fn(progress,preferences)
                     progress.finish()
                     if reservation:
                         try:usage.finish(reservation['reservation_id'],'succeeded')
@@ -1234,8 +1283,9 @@ def main(resume_pack=None, *, dispatcher=None):
         if match:
             preferences = settings(load_state(), msg.from_user.id)
             choices = {'censor_mode':censor_mode(msg.from_user.id),
-                       'family_filter_enabled':preferences.get('family_filter_enabled') is True}
-            sent = bot.send_message(msg.chat.id, pack_choice_text(choices), reply_markup=pack_choice_keyboard(choices))
+                       'family_filter_enabled':preferences.get('family_filter_enabled') is True,
+                       'profanity_level':profanity_level(preferences.get('profanity_level'))}
+            sent = bot.send_message(msg.chat.id, pack_choice_text(), reply_markup=pack_choice_keyboard(choices))
             with pack_choice_lock:
                 cutoff = time.monotonic()-1800
                 for key in list(pending_pack_choices):
@@ -1253,7 +1303,8 @@ def main(resume_pack=None, *, dispatcher=None):
             bot.reply_to(msg, 'Обработка надписей '+status+'. Проверка видео может занять больше времени.')
         elif msg.text == '⚙️ Настройки':
             selected = censor_mode(msg.from_user.id)
-            bot.send_message(msg.chat.id, censor_mode_text(selected), reply_markup=censor_mode_keyboard(selected))
+            level = profanity_level(settings(load_state(), msg.from_user.id).get('profanity_level'))
+            bot.send_message(msg.chat.id, censor_mode_text(selected), reply_markup=censor_mode_keyboard(selected,level))
         elif msg.text == 'Семейный фильтр':
             enabled = settings(load_state(), msg.from_user.id).get('family_filter_enabled') is True
             bot.send_message(msg.chat.id, family_filter_text(enabled), reply_markup=family_filter_keyboard(enabled))
@@ -1280,7 +1331,7 @@ def main(resume_pack=None, *, dispatcher=None):
         else:
             bot.reply_to(msg,'Пришлите картинку, стикер, видео, аудио или ссылку на стикерпак. Размер файла — до 20 МБ.')
 
-    @bot.callback_query_handler(func=lambda call: call.data in ('pack_choice_rewrite','pack_choice_blur', 'pack_choice_keep', 'pack_choice_remove', 'pack_choice_start','pack_choice_cancel'))
+    @bot.callback_query_handler(func=lambda call: call.data in ('pack_choice_rewrite','pack_choice_blur', 'pack_choice_keep', 'pack_choice_remove', 'pack_choice_standard','pack_choice_extended','pack_choice_start','pack_choice_cancel'))
     @safe_callback
     def choose_pack_processing(call):
         message = call.message
@@ -1299,6 +1350,8 @@ def main(resume_pack=None, *, dispatcher=None):
                     pending['choices']['censor_mode'] = action
                 elif action in ('keep','remove'):
                     pending['choices']['family_filter_enabled'] = action == 'remove'
+                elif action in ('standard','extended'):
+                    pending['choices']['profanity_level'] = action
                 if action in ('start','cancel'):
                     pending_pack_choices.pop(key)
                 choices = dict(pending['choices'])
@@ -1313,10 +1366,11 @@ def main(resume_pack=None, *, dispatcher=None):
             original = pending['message']
             source_name = pending['source']
             def selected_pack(progress, preferences):
-                pack_job(original,source_name,progress,{**preferences,**choices})
+                with use_profanity_level(choices['profanity_level']):
+                    pack_job(original,source_name,progress,{**preferences,**choices})
             run_job(original,selected_pack,kind='pack',lane='pack')
         else:
-            bot.edit_message_text(pack_choice_text(choices),chat_id=message.chat.id,message_id=message.message_id,
+            bot.edit_message_text(pack_choice_text(),chat_id=message.chat.id,message_id=message.message_id,
                                   reply_markup=pack_choice_keyboard(choices))
 
     bot.set_my_commands([types.BotCommand('start','Начать')])

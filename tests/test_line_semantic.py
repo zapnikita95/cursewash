@@ -17,6 +17,44 @@ def line(text, aliases=None):
 
 
 class LineSemanticTests(unittest.TestCase):
+    def test_dismissal_question_and_state_variations(self):
+        cases=(
+            ('ИДИ ТЫ НАХУЙ','ИДИ ТЫ ПРОЧЬ'),
+            ('Иди нахуй отсюда','Иди прочь отсюда'),
+            ('Пошёл ты нахуй','Пошёл ты прочь'),
+            ('Пошлите его нахуй','Пошлите его прочь'),
+            ('Нахуй надо','Зачем это нужно'),
+            ('Нахуя нужно?','Зачем это нужно?'),
+            ('Я хуй знает вообще','Я не знаю вообще'),
+            ('Мы в пизде','Мы в беде'),
+        )
+        for original,expected in cases:
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'].casefold(),expected.casefold())
+                self.assertFalse(result['unresolved'])
+
+    def test_elongated_exclamation_across_distant_rows(self):
+        lines=[line('ЕБААААААТЬ МОЙ'),line('РОТ НАХУЙ')]
+        lines[0].update(box=[0,0,180,30],confidence=.97,uncertain=False)
+        lines[1].update(box=[10,200,170,230],confidence=.95,uncertain=False)
+        plans=plan_edits(lines,allow_model=False)
+        self.assertEqual([p['expected'] for p in plans],['ДА КАК ТАКОЕ','ВОЗМОЖНО'])
+        self.assertFalse(any(p['unresolved'] for p in plans))
+
+    def test_rough_context_with_optional_level(self):
+        from russian_profanity import use_profanity_level
+        self.assertEqual(plan_edits([line('Мне срать')],allow_model=False)[0]['expected'],'Мне срать')
+        with use_profanity_level('extended'):
+            cases=(('Мне срать на это','Мне плевать на это'),
+                   ('Срать вечно','Плевать вечно'),
+                   ('Мы в жопе','Мы в беде'))
+            for original,expected in cases:
+                with self.subTest(original=original):
+                    plan=plan_edits([line(original)],allow_model=False)[0]
+                    self.assertEqual(plan['expected'].casefold(),expected.casefold())
+                    self.assertFalse(plan['unresolved'])
+
     def test_face_noun_preserves_anatomical_meaning_and_grammatical_role(self):
         cases = (
             ('Но еблет тебе разгрызу', 'Но лицо тебе разгрызу'),

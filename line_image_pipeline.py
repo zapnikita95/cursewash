@@ -56,6 +56,269 @@ def _additional_line(item, image, engine):
     return line,word
 
 
+_OCCLUDED_LEFT = re.compile(r'^(?P<subject>я|мы|ты|он|она|оно|они|вы|все)впи$', re.I)
+_OCCLUDED_FULL = re.compile(r'^(?P<subject>я|мы|ты|он|она|оно|они|вы|все)вп[ие]зде$', re.I)
+
+
+def _recover_occluded_caption(lines, image):
+    """Re-read fragmented rows where a foreground object interrupts glyphs.
+
+    Both OCR fragments and two crop readings must support the same phrase.
+    Inferred hidden letters do not become ordinary verified glyph geometry.
+    """
+    from line_ocr import _OCR_VISUAL
+    recovered=[]
+    removed=set()
+    for left in lines:
+        prefix=_key(left['text']).translate(_OCR_VISUAL)
+        if not _OCCLUDED_LEFT.fullmatch(prefix) or left['confidence']<.83:
+            continue
+        a=left['box']
+        height=a[3]-a[1]
+        for right in lines:
+            if right is left or id(right) in removed or right['confidence']<.75:
+                continue
+            b=right['box']
+            tail=_key(right['text']).translate(_OCR_VISUAL)
+            if (not 1<=len(tail)<=3 or not tail.endswith('е') or
+                    not 0<=b[0]-a[2]<=height*1.1 or
+                    abs(a[1]-b[1])>height*.25 or abs(a[3]-b[3])>height*.35):
+                continue
+            x1,y1,x2,y2=a[0],min(a[1],b[1]),b[2],max(a[3],b[3])
+            reads=[]
+            try:
+                for ratio,language in ((.76,'eslav'),(.54,'cyrillic')):
+                    text,confidence=recognize_crop(image.crop((x1,y1,x2,round(y1+(y2-y1)*ratio))),language=language)
+                    candidate=_key(text).translate(_OCR_VISUAL)
+                    reads.append((candidate,confidence))
+            except LineOCRError:
+                continue
+            exact=next((key for key,score in reads if score>=.82 and _OCCLUDED_FULL.fullmatch(key) and key.startswith(prefix)),None)
+            if not exact or not all(score>=.68 and len(key)==len(exact) and
+                                     sum(c!=d for c,d in zip(key,exact))<=1 for key,score in reads):
+                continue
+            visible=[char['box'] for char in left.get('chars',[]) if char.get('box') and char['start']>=len(prefix)-2]
+            if len(visible)!=2:continue
+            target_box=[min(box[0] for box in visible),y1,x2,y2]
+            result=_additional_line({'text':'пизде','x':target_box[0],'y':y1,
+                      'width':x2-target_box[0],'height':y2-y1,'confidence':max(score for _,score in reads)},image,'occluded_crop')
+            if not result:continue
+            row,word=result
+            row['occluded_fragment']=True
+            row['occluded_reference']={'text':left['text'][:-2],'box':[a[0],y1,target_box[0],y2]}
+            row['uncertain']=True
+            word['geometry_complete']=False
+            word['obscene_phrase']={'start':0,'end':len(word['text']),'replacement':'беде','basis':'occluded_recovered_phrase'}
+            recovered.append(row)
+            # Keep the original clean fragment geometry for the context and
+            # protect normal pixels. The uncertain fragments are not targets.
+            removed.add(id(right))
+            break
+    return [line for line in lines if id(line) not in removed]+recovered
+
+
+def _occluded_foreground(original, box):
+    import cv2
+    l,t,r,b=box
+    height=b-t
+    bottom=min(original.shape[0],b+height)
+    sample=original[t:bottom,l:r,:3].astype(np.int16)
+    neutral=((sample.max(axis=2)-sample.min(axis=2)<=30)&(sample.min(axis=2)>=145)).astype(np.uint8)
+    neutral=cv2.morphologyEx(neutral,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    contours,_=cv2.findContours(neutral,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+    foreground=np.zeros(neutral.shape,np.uint8)
+    for contour in contours:
+        x,y,w,h=cv2.boundingRect(contour)
+        if (w>=height*.32 and h>=height*.48 and y<height*.9 and y+h>height*1.10
+                and cv2.contourArea(contour)>=height**2*.12):
+            cv2.drawContours(foreground,[contour],-1,255,cv2.FILLED)
+    foreground=cv2.dilate(foreground,np.ones((3,3),np.uint8))
+    return foreground[:height].astype(bool)
+
+
+def _occluded_blur(current, word):
+    """Strong smooth blur behind a confirmed foreground contour."""
+    import cv2
+    l,t,r,b=word['box']
+    height=b-t
+    original=np.asarray(current).copy()
+    foreground=_occluded_foreground(original,word['box'])
+    if not foreground.any():
+        return blur_detected(current,{'text':word['text'],'x':l,'y':t,'width':r-l,'height':height},force_full=True)
+    region=original[t:b,l:r].copy()
+    weight=(~foreground).astype(np.float32)
+    sigma=max(5.,height*.33)
+    divisor=cv2.GaussianBlur(weight,(0,0),sigma)
+    clean=cv2.GaussianBlur(region[:,:,:3].astype(np.float32)*weight[:,:,None],(0,0),sigma)
+    clean=np.clip(clean/np.maximum(divisor[:,:,None],.001),0,255).astype(np.uint8)
+    region[:,:,:3][~foreground]=clean[~foreground]
+    original[t:b,l:r]=region
+    current.paste(Image.fromarray(original))
+    return {'text':word['text'],'box':word['box'],'boxes':[word['box']],'foreground_preserved':True}
+
+
+def _render_occluded(current,line,word):
+    """Try local layered text only when OCR can verify the composited caption."""
+    import cv2
+    from line_style import glyph_mask,tight
+    l,t,r,b=word['box']
+    original=np.asarray(current).copy()
+    foreground=_occluded_foreground(original,word['box'])
+    if not foreground.any():return None
+    reference=line['occluded_reference']
+    rl,rt,rr,rb=reference['box']
+    ref=original[rt:rb,rl:rr,:3]
+    if ref.size==0:return None
+    # Identify the bright warm caption from its intact neighbouring letters.
+    # Measure colour and actual ink height from the source rather than from
+    # the occluder's bounding box.
+    rgb=ref.astype(np.int16)
+    ink=(rgb[:,:,0]>=220)&(rgb[:,:,1]>=195)&(rgb[:,:,0]-rgb[:,:,2]>=8)
+    rows=np.flatnonzero(np.mean(ink,axis=1)>.15)
+    if len(rows)<(b-t)*.35:return None
+    top,bottom=int(rows[0]),int(rows[-1])+1
+    # A bright area beneath the caption (a reflection, sky, or paper)
+    # must not inflate glyph height. Several intact letter components
+    # sharing a baseline provide a stronger size/colour reference.
+    _,ref_labels,ref_stats,_=cv2.connectedComponentsWithStats(ink.astype(np.uint8),8)
+    h=b-t
+    references=[(i,y,y+hh) for i,(x,y,w,hh,area) in enumerate(ref_stats[1:],1)
+                if hh>=h*.30 and w>=h*.07 and area>=h*h*.018 and y<h*.60]
+    if len(references)>=2:
+        median_top=float(np.median([item[1] for item in references]))
+        references=[item for item in references if abs(item[1]-median_top)<=h*.12]
+        if len(references)>=2:
+            measured_top=round(float(np.median([item[1] for item in references])))
+            measured_bottom=round(float(np.median([item[2] for item in references])))
+            if measured_bottom-measured_top>=h*.35:
+                top,bottom=measured_top,measured_bottom
+                ink&=np.isin(ref_labels,[item[0] for item in references])
+    if bottom-top>(b-t)*.91:return None
+    ref_line,_=_additional_line({'text':reference['text'],'x':rl,'y':rt,'width':rr-rl,
+                                'height':rb-rt,'confidence':.95},current,'occluded_reference')
+    try:
+        style=infer_style(LinePlane(current,ref_line,[]))
+    except (ValueError,OSError,KeyError):
+        return None
+    if not style or style['score']<.62:return None
+    new_text=word['obscene_phrase']['replacement'].upper()
+    glyph_crop=tight(glyph_mask(style['font'],new_text))
+    if glyph_crop is None:return None
+    glyph,_=glyph_crop
+    # Locate the old bright letters independently of their shadow. Near
+    # the occluder, partially interrupted letters may have detached lower
+    # fragments. Include those only within the observed text lane.
+    region=original[t:b,l:r].copy()
+    pixels=region[:,:,:3].astype(np.int16)
+    gh=bottom-top
+    bright=(pixels[:,:,0]>=222)&(pixels[:,:,1]>=197)&(pixels[:,:,0]-pixels[:,:,2]>=8)
+    bright[:max(0,top-3)]=False
+    bright[min(h,bottom+round(gh*.30)):]=False
+    bright[foreground]=False
+    _,labels,stats,_=cv2.connectedComponentsWithStats(bright.astype(np.uint8),8)
+    letters=np.zeros_like(bright)
+    for i,(x,y,w,hh,area) in enumerate(stats[1:],1):
+        if area>=10 and hh>=max(2,gh*.06) and y<top+gh*.68:
+            letters|=labels==i
+    if not letters.any():return None
+    _,occupied_x=np.where(letters)
+    old_left,old_right=int(occupied_x.min()),int(occupied_x.max())+1
+    for i,(x,y,w,hh,area) in enumerate(stats[1:],1):
+        if area>=6 and hh>=2 and y<=bottom+gh*.23 and x>=old_left-2 and x+w<=old_right+5:
+            letters|=labels==i
+    natural_width=round(gh*glyph.shape[1]/glyph.shape[0])
+    width=min(r-l-8,max(natural_width,round((old_right-old_left)*len(new_text)/max(1,len(word['text'])))))
+    if width<=0:return None
+    glyph=cv2.resize(glyph,(width,gh),interpolation=cv2.INTER_AREA).astype(np.float32)/255
+    alpha=np.zeros(foreground.shape,np.float32)
+    left=max(4,min(r-l-width-4,old_left+4))
+    alpha[top:bottom,left:left+width]=glyph
+    unoccluded=alpha.copy()
+    alpha[foreground]=0
+    # Recover the old text shadow as part of the edit, rather than leaving
+    # the low-frequency ghost around individually inpainted bright strokes.
+    radius=max(6,round(gh*.15))
+    kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(radius*2+1,radius*2+1))
+    mask=cv2.dilate(letters.astype(np.uint8),kernel)
+    shift=cv2.warpAffine(mask,np.float32([[1,0,1],[0,1,max(2,round(gh*.065))]]),(r-l,h))
+    mask=np.maximum(mask,shift)
+    mask[foreground]=0
+    outer=cv2.dilate(mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5)))
+    outer[foreground]=0
+    weights=np.clip(cv2.distanceTransform(outer,cv2.DIST_L2,5)/3,0,1)
+    weights[mask>0]=1
+    weights[foreground]=0
+    # Existing bounded local photo reconstruction tries installed LaMa
+    # weights and falls back to classical inpainting. Only the feathered
+    # edit mask is composited; no regenerated foreground pixels are used.
+    from rewrite_render import _reconstruct_region
+    generated=_reconstruct_region(current,word['box'],max(64,h),local_mask=outer>0)
+    if generated is None:
+        canvas_mask=np.zeros(original.shape[:2],np.uint8)
+        canvas_mask[t:b,l:r]=outer
+        fill=cv2.inpaint(np.ascontiguousarray(original[:,:,:3]),canvas_mask,5,cv2.INPAINT_TELEA)[t:b,l:r]
+    else:
+        fill=np.asarray(generated)[:,:,:3]
+    background=region[:,:,:3].astype(np.float32)*(1-weights[:,:,None])+fill.astype(np.float32)*weights[:,:,None]
+    # Preserve the measured gradient from top to bottom of the intact text.
+    gradient=np.zeros((b-t,3),np.float32)
+    for row in range(top,bottom):
+        values=ref[row][ink[row]]
+        gradient[row]=np.median(values,axis=0) if len(values) else style['fill']
+    gradient[:top]=gradient[top]
+    gradient[bottom:]=gradient[bottom-1]
+    gradient=cv2.GaussianBlur(gradient,(1,0),1.4)
+    # Match the source's soft edge and downward diffused shadow, then
+    # occlude those effects by the original foreground contour.
+    painted_alpha=cv2.GaussianBlur(unoccluded,(0,0),max(.9,gh*.021))
+    painted_alpha[foreground]=0
+    shadow_shape=cv2.warpAffine(unoccluded,np.float32([[1,0,1],[0,1,max(2,gh*.055)]]),(r-l,h))
+    shadow=cv2.GaussianBlur(shadow_shape,(0,0),max(2.,gh*.075))*.58
+    shadow=np.maximum(shadow,cv2.GaussianBlur(unoccluded,(0,0),max(1.,gh*.028))*.24)
+    shadow[foreground]=0
+    background*=1-shadow[:,:,None]
+    background=background*(1-painted_alpha[:,:,None])+gradient[:,None,:]*painted_alpha[:,:,None]
+    region[:,:,:3][~foreground]=np.clip(background,0,255).astype(np.uint8)[~foreground]
+    original[t:b,l:r]=region
+    proposed=Image.fromarray(original)
+    expected=_key(reference['text']+new_text)
+    reads=[]
+    try:
+        for ratio,language in ((.76,'eslav'),(.80,'eslav')):
+            read,score=recognize_crop(proposed.crop((rl,t,r,round(t+(b-t)*ratio))),language=language)
+            reads.append((_key(read),score))
+    except LineOCRError:return None
+    exact=any(key==expected and score>=.78 for key,score in reads)
+    if not exact:
+        # A hidden glyph may be read as a similar shape. Accept only if two
+        # independent crop sizes agree on the other letters, the mismatch
+        # belongs to a substantially covered rendered glyph, and the complete
+        # unoccluded raster reads exactly as the requested replacement.
+        prefix_len=len(_key(reference['text']))
+        mismatch_sets=[{i for i,(a,c) in enumerate(zip(key,expected)) if a!=c}
+                       for key,score in reads if score>=.78 and len(key)==len(expected) and not _contains_profanity(key)]
+        if len(mismatch_sets)!=2 or len(mismatch_sets[0])!=1 or mismatch_sets[0]!=mismatch_sets[1]:return None
+        index=next(iter(mismatch_sets[0]))-prefix_len
+        if index<0 or index>=len(new_text):return None
+        from line_style import face
+        font=face(style['font'],100)
+        total=font.getlength(new_text)
+        start=left+round(width*font.getlength(new_text[:index])/total)
+        end=left+round(width*font.getlength(new_text[:index+1])/total)
+        total_ink=float(unoccluded[:,start:end].sum())
+        visible=float(alpha[:,start:end].sum())/max(1.,total_ink)
+        if not .12<=visible<=.72:return None
+        clean_raster=Image.fromarray(np.uint8(255*(1-glyph)))
+        from PIL import ImageOps
+        try:
+            read,score=recognize_crop(ImageOps.expand(clean_raster,border=8,fill=255),language='cyrillic')
+        except LineOCRError:return None
+        if _key(read)!=_key(new_text) or score<.85:return None
+    return proposed,{'box':word['box'],'font':style['font'],'foreground_preserved':True,
+                     'occluded_output_exact_ocr':exact,'occluded_glyph_height_px':gh,
+                     'occluded_background_mask_pixels':int(np.count_nonzero(outer))}
+
+
 def _terminal_residual(plane, pixels, style, evidence, side):
     """Check actual surviving source ink outside the new terminal glyph."""
     import cv2
@@ -282,12 +545,29 @@ def _verify_preserved_spans(plane, current, proposed, rendered, reads):
     return True
 
 
+def _style_cased_edits(candidate,plan):
+    case=candidate.get('animation_case')
+    if candidate.get('uppercase') is True or case=='upper':
+        return [dict(edit,replacement=edit['replacement'].upper()) for edit in plan['edits']]
+    if case=='lower':
+        return [dict(edit,replacement=edit['replacement'].lower()) for edit in plan['edits']]
+    return list(plan['edits'])
+
+
+def _animation_case(style,case):
+    if style is None or case not in ('upper','lower'):
+        return style
+    for candidate in [style]+style.get('_alternatives',[])+style.get('_verification_alternatives',[]):
+        candidate['animation_case']=case
+        candidate['uppercase']=case=='upper'
+    return style
+
+
 def _render_preserving_words(plane, current, styles, plan, emit):
     """Keep the original pixels of uncertain unaffected words."""
     had_render=False
     for candidate in styles:
-        edits=[dict(edit,replacement=edit['replacement'].upper())
-               if candidate.get('uppercase') is True else edit for edit in plan['edits']]
+        edits=_style_cased_edits(candidate,plan)
         proposed=current
         rendered=[]
         for edit in edits:
@@ -345,9 +625,10 @@ def _render_line(plane, current, style, plan, emit):
     if extra:attempts_by_layout.extend(((False,extra),(True,extra)))
     for fallback, candidates in attempts_by_layout:
         for candidate in candidates:
-            edits=[dict(edit,replacement=edit['replacement'].upper())
-                   if candidate.get('uppercase') is True else edit for edit in plan['edits']]
+            edits=_style_cased_edits(candidate,plan)
             expected=apply_line_edits(plane.line,edits)
+            if candidate.get('animation_case')=='upper':expected=expected.upper()
+            elif candidate.get('animation_case')=='lower':expected=expected.lower()
             if fallback:
                 attempts=[(plane,proportional_fallback_style(plane,candidate))]
             else:
@@ -366,6 +647,8 @@ def _blur(current,line,word,neighbours=()):
     box=word.get('box')
     if not box:
         return None
+    if line.get('occluded_fragment'):
+        return _occluded_blur(current,word)
     try:
         plane=LinePlane(current,line,neighbours)
         region=plane.span(word['start'],word['end'])
@@ -544,6 +827,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
         emit({'stage':'line_ocr','outcome':'legacy_fallback','reason':type(exc).__name__})
         return None
     lines.sort(key=lambda line:(line['box'][1],line['box'][0]))
+    lines=_recover_occluded_caption(lines,original)
     mark_obscene_lines(lines)
     mark_cross_line_idioms(lines)
     targets=[(line,word) for line in lines for word in line['words'] if word['profane']]
@@ -629,18 +913,40 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
         pending=list(line_targets)
         if progress:progress()
         try:
-            if plan['edits'] and not plan['unresolved']:
+            if line.get('occluded_fragment'):
+                result=_render_occluded(current,line,line_targets[0])
+                if result:
+                    current,evidence=result
+                    word=line_targets[0]
+                    report['rewritten'].append({'text':word['text'],'replacement':word['obscene_phrase']['replacement'],
+                                                'basis':'occluded_layered_rewrite',**evidence})
+                    report['censored'].append({'text':word['text'],'box':word['box']})
+                    pending=[]
+                else:
+                    diagnostics['render_hold']+=len(line_targets)
+                report['difficulty'].append({'recognition':'complex','background':'art_overlap','geometry':'occluded',
+                                             'render_route':'local_foreground_layer' if result else 'local_foreground_protected_blur','box':line['box']})
+                emit({'stage':'line_render','outcome':'occluded_geometry','box':line['box']})
+            elif plan['edits'] and not plan['unresolved']:
                 plane=LinePlane(original,line,lines)
                 # Per-animation reuse of a previously *verified* typeface.
                 # Full recognition and independent output OCR still run on
                 # each distinct frame; current color/contour/mask are inferred.
                 style_key=(line['text'],plane.width//8,plane.height//8)
-                cached=style_cache.get(style_key) if style_cache is not None else None
+                temporal=callable(getattr(style_cache,'match',None)) and callable(getattr(style_cache,'remember',None))
+                track,cached=style_cache.match(line,plan) if temporal else (None,style_cache.get(style_key) if style_cache is not None else None)
                 style=infer_style(plane,reuse=cached) if cached is not None else None
                 reused=style is not None
-                if reused:emit({'stage':'line_style','outcome':'reuse','font':style['font']})
+                if reused:
+                    if temporal:
+                        # The accepted artistic pose and letter case are a
+                        # temporal reference. Keep fresh masks/fill/contour
+                        # and allow the ordinary independent OCR to veto it.
+                        for attribute in ('uppercase','shear'):
+                            if attribute in cached:style[attribute]=cached[attribute]
+                    emit({'stage':'line_style','outcome':'reuse','font':style['font'],'temporal':temporal})
                 else:style=infer_style(plane)
-                if style is not None:
+                if style is not None and not (temporal and reused):
                     related=_related_style(line,style,previous_styles)
                     if related:
                         difference=np.linalg.norm(np.asarray(related['fill'])-np.asarray(style['fill']))
@@ -651,6 +957,16 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                                 style=guided
                         elif related['font']!=style['font']:
                             style=infer_style(plane,preferred=related['font']) or style
+                animation_case=None
+                if temporal and style is not None:
+                    prior_case=cached.get('animation_case') if cached else None
+                    reference_case=style_cache.case_reference(line,tess)
+                    animation_case=(prior_case or reference_case) if reused else (reference_case or prior_case)
+                    if animation_case is None:
+                        letters=''.join(char for char in line['text'] if char.isalpha())
+                        if style.get('uppercase') is True or letters.isupper():animation_case='upper'
+                        elif letters.islower():animation_case='lower'
+                    style=_animation_case(style,animation_case)
                 profile=assess_line_difficulty(line,lines,plane,style,plan)
                 report['difficulty'].append(dict(profile,box=line['box']))
                 emit({'stage':'line_difficulty','outcome':profile['render_route'],**profile})
@@ -663,13 +979,16 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                         # frame into a blur. Retry the full font catalogue.
                         full_style=infer_style(plane)
                         if full_style is not None:
+                            full_style=_animation_case(full_style,animation_case)
                             proposed,rendered,accepted_style,reason=_render_line(plane,current,full_style,plan,emit)
                     if reason:
                         diagnostics[reason]+=len(line_targets)
                     else:
                         current=proposed
                         previous_styles.append((line,accepted_style))
-                        if style_cache is not None and accepted_style['score']>=.85:
+                        if temporal:
+                            style_cache.remember(track,line,plan,accepted_style)
+                        elif style_cache is not None and accepted_style['score']>=.85:
                             style_cache[style_key]={key:accepted_style[key] for key in
                                                    ('font','score','fill','stroke','texture_kind')
                                                    if key in accepted_style}

@@ -5,6 +5,16 @@ def sample(*items):
  return lambda source,target:{'candidates':[{'replacement':text,'reasons':reasons} for text,reasons in items]}
 
 class GuardedModelTests(unittest.TestCase):
+ def test_dismissal_rejects_unrelated_destinations_even_after_pronoun(self):
+  for context in ('иди ты нахуй','пошёл он нахуй','пошлите его нахуй','уходи-ка ты нахуй'):
+   with self.subTest(context=context):
+    self.assertIsNone(guarded_model_replacement(context,'нахуй',proposer=sample(('в траву',[]))))
+    choice=guarded_model_replacement(context,'нахуй',proposer=sample(('в траву',[])),allow_fallback=True)
+    self.assertEqual(choice['replacement'],'прочь')
+ def test_elliptical_question_supplies_the_missing_object_in_legacy_word_route(self):
+  self.assertIsNone(guarded_model_replacement('нахуй надо','нахуй',proposer=sample(('зачем',[]))))
+  choice=guarded_model_replacement('нахуй надо','нахуй',proposer=sample(('зачем',[])),allow_fallback=True)
+  self.assertEqual(choice['replacement'],'зачем это')
  def test_person_insult_cannot_replace_face_or_question_object(self):
   for context,target,wrong,correct in (
    ('Но еблет тебе разгрызу','еблет','дурак','лицо'),

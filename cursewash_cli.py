@@ -10,10 +10,18 @@ def main():
     image.add_argument('source', type=Path)
     image.add_argument('destination', type=Path)
     image.add_argument('--mode', choices=('rewrite', 'blur'), default='rewrite')
+    image.add_argument('--level', choices=('standard', 'extended'), default='standard')
     audio = sub.add_parser('audio', help='Censor speech in audio or MP4 video')
     audio.add_argument('source', type=Path)
     audio.add_argument('destination', type=Path)
+    audio.add_argument('--level', choices=('standard', 'extended'), default='standard')
     args = parser.parse_args()
+    from russian_profanity import use_profanity_level
+    with use_profanity_level(args.level):
+        return process(args, parser)
+
+
+def process(args, parser):
     if args.kind == 'image':
         if args.destination.exists():
             parser.error('Destination already exists')

@@ -26,7 +26,7 @@ def _run(args):
         raise RuntimeError('FFmpeg/FFprobe failed: ' + result.stderr.decode('utf-8', 'replace')[-1000:])
     return result.stdout
 
-def _probe(source):
+def _probe(source, *, timing=False):
     raw = _run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
                 '-show_entries', 'stream=codec_name,width,height,r_frame_rate,avg_frame_rate:format=duration',
                 '-of', 'json', str(source)])
@@ -36,38 +36,67 @@ def _probe(source):
     stream = info['streams'][0]
     try:
         width, height = int(stream['width']), int(stream['height'])
-        avg = stream.get('avg_frame_rate', '0/0')
-        fps = Fraction(avg if avg not in ('0/0', '0', '0/1') else stream['r_frame_rate'])
-        duration = float(info['format']['duration'])
-    except (KeyError, ValueError, ZeroDivisionError) as exc:
-        raise ValueError('Cannot read sticker dimensions, frame rate or duration.') from exc
+    except (KeyError,ValueError,TypeError) as exc:
+        raise ValueError('Cannot read sticker dimensions.') from exc
+    fps=None
+    for key in ('avg_frame_rate','r_frame_rate'):
+        try:
+            candidate=Fraction(stream.get(key,'0/0'))
+            if candidate>0:
+                fps=candidate
+                break
+        except (ValueError,ZeroDivisionError,TypeError):pass
+    try:duration=float(info.get('format',{}).get('duration'))
+    except (TypeError,ValueError):duration=None
     if stream.get('codec_name') != 'vp9':
         raise ValueError('Only VP9 WebM video stickers are supported.')
     if max(width, height) != 512 or min(width, height) > 512 or min(width, height) <= 0:
         raise ValueError('Sticker must fit 512x512 with one side exactly 512 pixels.')
-    if width % 2 or height % 2:
-        raise ValueError('Sticker dimensions must be even for VP9 alpha encoding.')
-    if fps <= 0 or fps > 30 or not (0 < duration <= 3.01):
-        raise ValueError('Video sticker must be at most 3 seconds and 30 frames per second.')
+    # libvpx-vp9 accepts odd chroma dimensions (e.g. 511x512) with
+    # yuva420p. Telegram's constraint is one 512px side, not divisibility.
     audio = json.loads(_run(['ffprobe', '-v', 'error', '-select_streams', 'a',
                              '-show_entries', 'stream=index', '-of', 'json', str(source)]))
     if audio.get('streams'):
         raise ValueError('Video stickers with an audio stream are unsupported.')
     frameinfo = json.loads(_run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
-                                 '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'json', str(source)]))
+                                 '-show_entries', 'frame=best_effort_timestamp_time,pkt_duration_time,duration_time', '-of', 'json', str(source)]))
     try:
         times = [float(frame['best_effort_timestamp_time']) for frame in frameinfo['frames']]
     except (KeyError, ValueError, TypeError) as exc:
         raise ValueError('Cannot read all video frame timestamps.') from exc
     if not times or len(times) > 91:
         raise ValueError('Video sticker contains an invalid number of frames.')
-    step = float(1 / fps)
-    # WebM timestamps are quantized to milliseconds. Reject variable-rate files.
-    if any(abs((t - times[0]) - i * step) > 0.003 for i, t in enumerate(times)):
-        raise ValueError('Variable-frame-rate video stickers are not supported.')
-    if abs(duration - len(times) * step) > step + 0.005:
-        raise ValueError('Sticker frame count and duration are inconsistent.')
-    return width, height, fps, duration, len(times)
+    import math
+    if any(not math.isfinite(t) for t in times) or any(b<=a for a,b in zip(times,times[1:])):
+        raise ValueError('Video sticker timestamps must be finite and strictly increasing.')
+    relative=[t-times[0] for t in times]
+    if duration is None or not math.isfinite(duration):
+        # A streamed WebM may omit container duration. A declared final
+        # packet duration or a valid stream cadence supplies the final hold.
+        last=frameinfo['frames'][-1]
+        tail=None
+        for key in ('duration_time','pkt_duration_time'):
+            try:
+                value=float(last[key])
+                if math.isfinite(value) and value>0:tail=value;break
+            except (KeyError,ValueError,TypeError):pass
+        if tail is None and fps is not None and 0<fps<=30:
+            tail=float(1/fps)
+        if tail is None:raise ValueError('Cannot determine final sticker frame duration.')
+        duration=relative[-1]+tail
+    tail=duration-relative[-1]
+    # Millisecond rounding is inherent to WebM. Reject a genuinely faster
+    # sequence, but do not reject legitimate variable frame holds.
+    min_step=1/30-.001
+    if not (0<duration<=3.01) or tail<min_step or any(b-a<min_step for a,b in zip(relative,relative[1:])):
+        raise ValueError('Video sticker must be at most 3 seconds and 30 frames per second.')
+    if fps is None or fps>30:
+        fps=min(Fraction(30),Fraction(len(times),1)/Fraction(str(duration)))
+    step=float(1/fps)
+    fixed=(all(abs(t-i*step)<=.003 for i,t in enumerate(relative))
+           and abs(duration-len(times)*step)<=.005)
+    result=(width,height,fps,duration,len(times))
+    return (*result,relative,tail,fixed) if timing else result
 
 def _decode(source, directory):
     directory.mkdir()
@@ -183,11 +212,134 @@ def censor_frame_baseline(source, destination, *, collect_rewrite=False):
     return report
 
 
+class _AnimationStyleCache(dict):
+    """Verified typeface tracks for spatially related caption lines in one job."""
+    def __init__(self):
+        super().__init__()
+        self.frame=0
+        self.next_track=0
+        self.claimed=set()
+
+    def begin_frame(self):
+        # Count distinct frames. Exact duplicate frames already have a
+        # verified rendered result and do not age out an otherwise live track.
+        self.frame+=1
+        self.claimed.clear()
+
+    @staticmethod
+    def _identity(line,plan):
+        def compact(value):
+            return ''.join(char for char in str(value).casefold().replace('ё','е') if char.isalnum())
+        words=line.get('words') or ()
+        # A visual OCR alias of a known profanity should not create a new
+        # style track; ordinary neighboring words and the semantic result
+        # remain part of the identity.
+        source=' '.join(str((word.get('normalized') or word.get('text','')) if word.get('profane') else word.get('text',''))
+                        for word in words) if words else line.get('text','')
+        return compact(source),compact(plan.get('expected',''))
+
+    @staticmethod
+    def case_reference(line,independent):
+        """Corroborate uniform source case using already-run independent OCR."""
+        from line_ocr import normalize_profanity
+        from line_image_pipeline import _overlap
+        cases=[]
+        count=0
+        for word in line.get('words',[]):
+            source=str(word.get('text',''))
+            if not any(char.isalpha() for char in source):
+                continue
+            box=word.get('box')
+            normalized=normalize_profanity(word.get('normalized') or source) if word.get('profane') else source.casefold()
+            observations=[]
+            for item in independent:
+                token=str(item.get('text',''))
+                key=normalize_profanity(token) if word.get('profane') else token.casefold()
+                if key!=normalized or item.get('confidence',0)<.72:
+                    continue
+                x,y,w,h=(float(item[k]) for k in ('x','y','width','height'))
+                if not box or _overlap(box,[x,y,x+w,y+h])<.65:
+                    continue
+                letters=''.join(c for c in token if c.isalpha())
+                if letters:observations.append(('upper' if letters.isupper() else 'lower' if letters.islower() else None,len(letters)))
+            if not observations or any(item[0]!=observations[0][0] for item in observations):
+                return None
+            case,letters=observations[0]
+            cases.append(case);count+=letters
+        return cases[0] if count>=3 and cases and all(case==cases[0] for case in cases) else None
+
+    def match(self,line,plan):
+        import math
+        from statistics import mean
+        identity=self._identity(line,plan)
+        if not all(identity):
+            return None,None
+        l,t,r,b=map(float,line['box'])
+        width,height=max(1.,r-l),max(1.,b-t)
+        cx,cy=mean((l,r)),mean((t,b))
+        candidates=[]
+        for key,entry in self.items():
+            if not isinstance(key,int) or key in self.claimed or self.frame-entry['frame']>8:
+                continue
+            if entry['identity']!=identity:
+                continue
+            a,u,c,v=entry['box']
+            old_w,old_h=max(1.,c-a),max(1.,v-u)
+            wr,hr=width/old_w,height/old_h
+            distance=math.hypot(cx-(a+c)/2,cy-(u+v)/2)/max(height,old_h)
+            if not (.70<=wr<=1.43 and .70<=hr<=1.43 and distance<=2.25):
+                continue
+            cost=distance+abs(math.log(wr))+abs(math.log(hr))
+            candidates.append((cost,key))
+        candidates.sort()
+        if not candidates or len(candidates)>1 and candidates[1][0]-candidates[0][0]<.16:
+            return None,None
+        track=candidates[0][1]
+        self.claimed.add(track)
+        return track,self[track]['profile']
+
+    def remember(self,track,line,plan,style):
+        # Called only after independently verified rendering. The source
+        # similarity/ink guards still apply on every attempted style reuse.
+        profile={key:style[key] for key in ('font','score','fill','stroke','texture_kind','uppercase','shear','animation_case')
+                 if key in style}
+        if not {'font','score','fill','stroke'}<=profile.keys():
+            return
+        entry=self.get(track)
+        if entry is None:
+            track=self.next_track
+            self.next_track+=1
+            entry={'identity':self._identity(line,plan),'profile':profile,'alternative':None}
+        elif entry['profile']['font']==profile['font']:
+            # Keep the original validated family and pose, not whichever
+            # compression-altered local rank happens to win the next frame.
+            entry['alternative']=None
+        else:
+            old=entry.get('alternative')
+            count=old['count']+1 if old and old['profile']['font']==profile['font'] and old['frame']==self.frame-1 else 1
+            entry['alternative']={'profile':profile,'count':count,'frame':self.frame}
+            if count>=2:
+                # Genuine source/style changes are allowed after two
+                # consecutive verified alternatives; one weak frame cannot
+                # overwrite a stable face for the rest of the animation.
+                entry['profile']=profile
+                entry['alternative']=None
+        entry['box']=tuple(map(float,line['box']))
+        entry['frame']=self.frame
+        self[track]=entry
+        self.claimed.add(track)
+        while len(self)>24:
+            oldest=min((key for key,entry in self.items() if isinstance(key,int)),
+                       key=lambda key:self[key]['frame'],default=None)
+            if oldest is None:break
+            self.pop(oldest)
+
+
 def make_rewrite_frame_censor(progress=None,diagnostic=None):
     """Reuse successful proposals and identical frames only within one job."""
     from collections import OrderedDict
     import copy, hashlib
-    proposal_cache = {}; style_cache = {}; frame_cache = OrderedDict(); frame_index = 0
+    proposal_cache = {}; style_cache = _AnimationStyleCache(); frame_cache = OrderedDict(); frame_index = 0
     def censor(source, destination):
         nonlocal frame_index
         frame_index += 1
@@ -218,6 +370,7 @@ def make_rewrite_frame_censor(progress=None,diagnostic=None):
         import inspect
         parameters=inspect.signature(censor_and_rewrite).parameters
         style_options={'style_cache':style_cache} if 'style_cache' in parameters or any(p.kind==inspect.Parameter.VAR_KEYWORD for p in parameters.values()) else {}
+        style_cache.begin_frame()
         result=censor_and_rewrite(source,destination,censor_fn=censor_frame_baseline,line_aware=True,
                                   proposal_cache=proposal_cache,progress=progress,**style_options,**({'diagnostic':trace} if diagnostic else {}))
         diagnostics=result.get('rewrite_diagnostics',{})
@@ -240,7 +393,7 @@ def censor_video_sticker(source, destination, *, frame_censor=censor_image, max_
     if source.suffix.lower() != '.webm' or destination.suffix.lower() != '.webm':
         raise ValueError('Only WebM video stickers are supported; TGS is not supported.')
     if max_output_bytes <= 0: raise ValueError('Output limit must be positive.')
-    width, height, fps, duration, expected = _probe(source)
+    width,height,fps,duration,expected,times,tail,fixed=_probe(source,timing=True)
     with tempfile.TemporaryDirectory(prefix='sticker-', dir=str(destination.parent)) as tmp:
         tmp = Path(tmp)
         frames = _decode(source, tmp / 'source')
@@ -257,18 +410,28 @@ def censor_video_sticker(source, destination, *, frame_censor=censor_image, max_
             if progress is not None: progress(index, expected)
         staged = tmp / 'result.webm'
         fit = False
-        for crf in (30, 40, 50):
-            _run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-                  '-framerate', str(fps), '-i', str(outdir / '%04d.png'), '-an',
-                  '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0',
-                  '-b:v', '0', '-crf', str(crf), '-deadline', 'good', str(staged)])
+        cadence=fps if fixed else Fraction(1000,max(34,round(tail*1000)))
+        timing_options=[]
+        if not fixed:
+            # Input PNGs carry the nominal final-frame duration; setpts
+            # provides the measured timestamp for every distinct image.
+            # No duplication, interpolation or discarded short caption.
+            stamps='+'.join(f'{round(timestamp*1000)}*eq(N\\,{i})' for i,timestamp in enumerate(times))
+            timing_options=['-vf',f'settb=expr=1/1000,setpts={stamps}',
+                            '-fps_mode','passthrough','-enc_time_base','1:1000']
+        for crf in (30,40,50):
+            _run(['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-y',
+                  '-framerate',str(cadence),'-i',str(outdir/'%04d.png'),'-an',*timing_options,
+                  '-c:v','libvpx-vp9','-pix_fmt','yuva420p','-auto-alt-ref','0',
+                  '-b:v','0','-crf',str(crf),'-deadline','good',str(staged)])
             if staged.stat().st_size <= max_output_bytes:
                 fit = True
                 break
         if not fit:
             raise ValueError('Processed video sticker exceeds the 256 KB limit.')
-        _, _, outfps, outduration, outcount = _probe(staged)
-        if outfps != fps or outcount != expected or abs(outduration - duration) > float(1/fps) + 0.005:
+        outw,outh,outfps,outduration,outcount,outtimes,_,_=_probe(staged,timing=True)
+        if ((outw,outh)!=(width,height) or outcount!=expected or (fixed and outfps!=fps)
+                or abs(outduration-duration)>.005 or any(abs(a-b)>.003 for a,b in zip(times,outtimes))):
             raise RuntimeError('Output frame count, frame rate or duration changed.')
         checked = _decode(staged, tmp / 'verify')
         if len(checked) != expected: raise RuntimeError('Output verification missed frames.')
@@ -283,7 +446,8 @@ def censor_video_sticker(source, destination, *, frame_censor=censor_image, max_
         with destination.open('xb') as dest, staged.open('rb') as src:
             shutil.copyfileobj(src, dest)
     return {'output': str(destination), 'frames': expected, 'fps': float(fps),
-            'duration': duration, 'censored': censored_count, 'rewrite_unresolved':rewrite_unresolved}
+            'duration': duration, 'variable_frame_rate':not fixed,
+            'censored': censored_count, 'rewrite_unresolved':rewrite_unresolved}
 
 
 def censor_tgs_sticker(source, destination, *, frame_censor=censor_image, max_output_bytes=MAX_BYTES, progress=None):

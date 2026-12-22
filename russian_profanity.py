@@ -5,6 +5,33 @@ This module is deliberately dependency-free and shared by both processing paths.
 """
 import re
 import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+PROFANITY_LEVELS = ('standard', 'extended')
+_level = ContextVar('profanity_level', default='standard')
+
+
+def profanity_level(value):
+    return value if value in PROFANITY_LEVELS else 'standard'
+
+
+@contextmanager
+def use_profanity_level(value):
+    """Keep independent jobs' language preferences isolated."""
+    token = _level.set(profanity_level(value))
+    try:
+        yield
+    finally:
+        _level.reset(token)
+
+
+_ROUGH = re.compile(
+    r'^(?:сра(?:ть|л[аио]?|ли|нь)|ср(?:у|ешь|ет|ем|ете|ут|и|ите)|'
+    r'насра(?:ть|л[аио]?|ли)|(?:за|об|вы|по)сра(?:ть(?:ся)?|л[аио]?(?:сь|ся)?)|'
+    r'жоп(?:а|ы|е|у|ои|ою|ам|ами|ах)?|задниц(?:а|ы|е|у|еи|ами|ах)|'
+    r'дерьм(?:о|а|у|е|ом)|срач(?:а|у|ем|е|и)?|сран(?:ыи|ая|ое|ые|ого|ои|ому|ым|ыми|ых|ую|ом))$'
+)
 
 # Visual lookalikes, applied only to tokens containing Cyrillic to avoid
 # turning ordinary English words into Cyrillic by accident.
@@ -39,7 +66,7 @@ _SAFE = re.compile(r'^(?:хлеб\w*|неб\w*|колеб\w*|тереб\w*|(?:у
 # «хер» substring, which would censor many neutral Russian words.
 _RU = re.compile(
     r'(?:хуй|ху[еяиюй]|пизд|пезд|пизж|пезж|бляд|блят|(?:у|вы|за|под|от|с)ъ?ебок|'
-    r'еб(?:ат|ал|ан|ар|аш|ав|ош|ос|обо|ешь|ет|ете|ем|ит|ил|ись|ист|ище|уч|ут|н(?:ешь|ет|ем|ете|ут|усь|итесь|ул|у)|к|л|у|и|ы|ен)|'
+    r'еб(?:а+т|ал|ан|ар|аш|ав|ош|ос|обо|ешь|ет|ете|ем|ит|ил|ись|ист|ище|уч|ут|н(?:ешь|ет|ем|ете|ут|усь|итесь|ул|у)|к|л|у|и|ы|ен)|'
     r'долб[оа]еб|мудоеб|херо(?:грыз|плет|сос)|хрено(?:грыз|плет)|'
     r'херн[яеюи]|херов|херотень|мудак|мудач|мудил|мудозвон|гандон|гондон|манд[аыоуе]|шлюх|пидор|пидар|пидр|педик|педераст|пидераст|залуп|'
     r'охрен(?:ел|ев|еет|еть)|обосра|'
@@ -111,6 +138,8 @@ def is_profanity(text: str) -> bool:
         token = normalize_token(match.group())
         if _safe_token(token):
             continue
+        if _level.get() == 'extended' and _ROUGH.fullmatch(token):
+            return True
         if _QUESTION_FORMS.fullmatch(token) or _SHORT_YOB.fullmatch(token):
             return True
         if any(pattern.fullmatch(token) for pattern,_ in _VULGAR_COMPOUNDS):

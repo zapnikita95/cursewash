@@ -718,16 +718,34 @@ _OBJECT_QUESTION_VERBS={'делать','сделать','хотеть','захо
 
 def _indifference_intent(word,prefix,suffix):
  if _INDIFFERENCE_FORMS.fullmatch(word):return True
+ if word in {'срать','насрать'}:
+  if re.search(r'\b(?:в туалет|в туалете|на горшок|живот|понос|в кустах)\b',prefix+' '+suffix,re.I):return False
+  if re.match(r'^\s+(?:надо|нужно|хочется)\b',suffix,re.I):return False
+  return bool(re.search(r'\b(?:мне|тебе|ему|ей|нам|вам|им|всем)\s+(?:(?:вообще|просто|абсолютно)\s+)?$',prefix,re.I)
+              or re.match(r'^\s+(?:на|вечно|всегда)\b',suffix,re.I) or not re.search(r'[а-яё]',prefix+suffix,re.I))
  if word!='поебать':return False
  left=re.findall(r'[а-яё]+',prefix.casefold())
  right=re.findall(r'[а-яё]+',suffix.casefold())
  return bool(left and left[-1] in {'мне','тебе','ему','ей','нам','вам','им'} and (not right or right[0]=='на'))
 
 
+def _dismissal_intent(word,prefix,morph):
+ if word not in {'нахуй','нахуи','нахер','нахрен'}:return False
+ left=re.findall(r'[а-яё]+',prefix.casefold())
+ if left and left[-1] in {'ты','вы','он','она','они','все','его','ее','их','меня','тебя','нас','вас'}:
+  left.pop()
+ if left and left[-1]=='ка':left.pop()
+ if not left:return False
+ motion={'идти','пойти','уйти','уходить','шагать','отправляться','ехать','поехать','уехать','катиться','валить','послать','посылать'}
+ return any(p.normal_form in motion for p in morph.parse(left[-1]))
+
+
 def _question_replacement(word,suffix,morph,prefix=''):
  """Recover the unexpressed object of the colloquial question where present."""
  after=re.findall(r'[а-яё]+',suffix.casefold())
  pronouns={'я','мы','ты','вы','он','она','оно','они'}
+ if word in {'нахуй','нахуи','нахуя','нахер','нахрен'} and after in (['надо'],['нужно']):
+  return 'зачем это'
  if word=='нахуя':return 'зачем'
  # Postposed colloquial emphasis follows an interrogative, while the
  # same root after a movement/imperative verb is a directional insult.
@@ -797,6 +815,25 @@ def _contextual_fallback(source,token,start,morph):
  after=following.group(1).casefold() if following else ''
  bare=not re.search(r'[а-яёa-z0-9]',prefix+suffix,re.I)
  word=token.casefold().replace('ё','е')
+ if _dismissal_intent(word,prefix,morph):return 'прочь'
+ if word in {'срать','насрать'}:
+  if _indifference_intent(word,prefix,suffix):return 'плевать'
+  if re.match(r'^\s+в\s+туалет\b',suffix,re.I):
+   return 'ходить' if word=='срать' else 'сходить'
+  return 'ходить в туалет' if word=='срать' else 'сходить в туалет'
+ if word in {'пизде','жопе','заднице'} and before=='в':return 'беде'
+ if word in {'жопа','задница','жопу','задницу','жопы','задницы','жопой','задницей','жопе','заднице'}:
+  inflection={'жопа':'зад','задница':'зад','жопу':'зад','задницу':'зад','жопы':'зада','задницы':'зада',
+              'жопой':'задом','задницей':'задом','жопе':'заду','заднице':'заду'}
+  return inflection[word]
+ if re.fullmatch(r'дерьм(?:о|а|у|е|ом)',word):
+  return {'дерьмо':'мусор','дерьма':'мусора','дерьму':'мусору','дерьме':'мусоре','дерьмом':'мусором'}[word]
+ if word=='срань':return 'ерунда'
+ if word=='срач':return 'бардак'
+ if re.fullmatch(r'сран(?:ый|ая|ое|ые|ого|ой|ому|ым|ыми|ых|ую|ом)',word):
+  return 'дурацк'+{'ый':'ий','ая':'ая','ое':'ое','ые':'ие','ого':'ого','ой':'ой','ому':'ому',
+                  'ым':'им','ыми':'ими','ых':'их','ую':'ую','ом':'ом'}[word[4:]]
+ if re.fullmatch(r'еба{2,}ть',word):return 'офигеть'
  praise=_praise_form(token,prefix,morph)
  if praise:
   replacement=_praise_fallback(praise,morph)
@@ -1111,6 +1148,7 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
   noun=_noun_intent(model_token,prefix,suffix,morph)
   normalized_token=model_token.casefold().replace('ё','е')
   question=_question_replacement(normalized_token,suffix,morph,prefix)
+  dismissal=_dismissal_intent(normalized_token,prefix,morph)
   interjection=_is_blya_interjection(normalized_token,prefix,suffix,morph) or normalized_token in _EXCLAMATION_VARIANTS
   indifference=_indifference_intent(normalized_token,prefix,suffix)
   quantity=_quantity_replacement(normalized_token,suffix,morph)
@@ -1152,10 +1190,14 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
      rejections.append('interjection_semantic_class')
      continue
     if question and replacement.casefold().replace('ё','е') not in (
-        {'что','чего'} if question=='что' else {'вообще','же','собственно'} if question=='вообще' else {'почему','зачем','с чего'}):
+        {'что','чего'} if question=='что' else {'вообще','же','собственно'} if question=='вообще' else
+        {'зачем это','для чего это'} if question=='зачем это' else {'почему','зачем','с чего'}):
      rejections.append('question_semantic_class')
      continue
     normalized_choice=replacement.casefold().replace('ё','е')
+    if dismissal and normalized_choice not in {'прочь','лесом','вон','к черту','подальше'}:
+     rejections.append('dismissal_semantic_class')
+     continue
     if indifference and normalized_choice not in _INDIFFERENCE_EQUIVALENTS:
      rejections.append('indifference_semantic_class')
      continue
