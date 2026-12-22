@@ -1067,6 +1067,36 @@ def _ink_profile(mask):
             'fine':roughness[0],'coarse':roughness[1]}
 
 
+def _calligraphic_face(mask, text, catalog):
+    """Match a long, thin capital swash independently of unreliable CTC cells."""
+    if not text[:1].isupper() or not any(c.islower() for c in text):
+        return None
+
+    def traits(ink):
+        data=tight(ink)
+        if not data:return None
+        crop=data[0]
+        h,w=crop.shape
+        top=crop[:max(1,round(h*.15)),:max(1,round(w*.38))]>110
+        profile=_ink_profile(crop)
+        return (np.count_nonzero(top.any(0))/h,float(top.mean()),profile['radius']) if profile else None
+
+    source=traits(mask)
+    if source is None or source[0]<.70 or source[1]>.35 or source[2]>3.5:
+        return None
+    distances=[]
+    for name in ('GreatVibes-Regular.ttf','MarckScript-Regular.ttf','BadScript-Regular.ttf',
+                 'CormorantInfant-Italic:400','Lobster-Regular.ttf','Caveat:400'):
+        if name not in catalog:continue
+        candidate=traits(glyph_mask(name,text))
+        if candidate:
+            delta=abs(source[0]-candidate[0])+abs(source[1]-candidate[1])+.025*abs(source[2]-candidate[2])
+            distances.append((delta,name))
+    if not distances:return None
+    distance,name=min(distances)
+    return (name,1.-distance) if distance<.25 else None
+
+
 def _specialized_style(plane,choices,cached,catalog):
     """Use measured edge texture and stroke width, not just filled silhouettes."""
     score,font,name,_,mask=choices[0]
@@ -1234,10 +1264,22 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
     input_pixels=plane.original.copy()
     input_pixels[~plane.valid,3]=0
     candidates=_ink_candidates(input_pixels)
+    front=plane.line.get('front_ink')
+    if front:
+        rgb=input_pixels[:,:,:3].astype(np.int16)
+        candidate=(rgb[:,:,0]>front['red'])&(rgb[:,:,1]>front['green'])&(
+            rgb[:,:,0]-rgb[:,:,2]>front['chroma'])&(input_pixels[:,:,3]>100)
+        l,t,r,b=front['box']
+        corners=cv2.perspectiveTransform(np.float32([[[l,t],[r,t],[r,b],[l,b]]]),plane.matrix)[0]
+        inside=np.zeros(candidate.shape,np.uint8)
+        cv2.fillPoly(inside,[np.round(corners).astype(np.int32)],255)
+        candidate&=inside>0
+        if .006<=np.mean(candidate)<=.65:
+            candidates=[('confirmed_front',candidate.astype(np.uint8)*255)]
     # Local morphological contrast recovers thin text on changing photographic
     # backgrounds, including a clipped caption at the image boundary.
     # Only a strong shape match can outrank ordinary palette candidates.
-    if np.mean(input_pixels[:,:,3]>100)>.65:
+    if not front and np.mean(input_pixels[:,:,3]>100)>.65:
         grey=cv2.cvtColor(input_pixels[:,:,:3],cv2.COLOR_RGB2GRAY)
         diameter=max(7,min(41,round(plane.height*.27)|1))
         kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(diameter,diameter))
@@ -1300,12 +1342,17 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
     choices.sort(key=lambda c:c[0], reverse=True)
     texture_kind='standard'
     source_ink=None
-    if reuse is None:
+    if reuse is None and not front:
         choices,texture_kind,source_ink=_specialized_style(plane,choices,cached,complete_catalog)
-    else:
+    elif reuse is not None:
         texture_kind=reuse.get('texture_kind','standard')
         source_ink=_ink_profile(choices[0][-1]) if texture_kind!='standard' else None
     score,font,_,stretch,mask=choices[0]
+    calligraphic=None
+    calligraphic_score=None
+    if reuse is None and front and front['kind']=='script' and choices[0][2]=='confirmed_front':
+        match=_calligraphic_face(mask,plane.line['text'],catalog)
+        if match:calligraphic,calligraphic_score=match
     if reference_fill is not None and texture_kind=='standard':
         # A nearby or visually comparable row supplies a second measurement
         # of the ink. Prefer a supported same-color glyph mask if the weak
@@ -1333,10 +1380,15 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
                 score,font,_,stretch,mask=alternative
     if score<.43:
         return None
+    if calligraphic is not None:
+        font=calligraphic
+        score=calligraphic_score
+        measured=_rank(plane,mask,[],font,tight(mask)[0],include_words=False)
+        stretch=measured[1]
     def profile(choice):
         rank,typeface,_,deformation,ink_mask=choice
         observed_mask=ink_mask
-        ink_mask=_repeated_glyph_band(plane,ink_mask)
+        if not front:ink_mask=_repeated_glyph_band(plane,ink_mask)
         side_bounds=None
         if texture_kind=='thin_stroke':
             ink_mask,side_bounds=_side_art_bounds(plane,ink_mask)
@@ -1365,7 +1417,12 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
         shear=_estimate_shear(plane,ink_mask,typeface)
         if abs(shear)<.08 and abs(observed_slant)>.11:shear=observed_slant
         unique={}
+        if typeface==calligraphic:unique[typeface]=round(rank,3)
         for value,key,_,_,_ in choices:unique.setdefault(key,round(value,3))
+        if front:
+            stroke,outline=0,None
+            if front['kind']=='display' or typeface==calligraphic:shear=0.
+            if typeface==calligraphic:weight_delta=0.
         return {'font':typeface,'score':float(rank),'stretch':float(deformation),'mask':ink_mask,
                 'fill':fill,'stroke':stroke,'outline':outline,
                 'artwork_mask_refined':artwork_mask_refined,'side_bounds':side_bounds,
@@ -1373,8 +1430,18 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
                 'shear':shear,'boldness':weight_delta*.48,'uppercase':uppercase,
                 'weight_delta_em':weight_delta,'weight_references':weight_references,
                 'layout':_calibrate_layout(plane,ink_mask,typeface),
-                'ranking':list(unique.items())[:8]}
+                'ranking':list(unique.items())[:8],
+                'front_display':bool(front and front['kind']=='display'),
+                'front_script':bool(front and front['kind']=='script')}
     selected=profile((score,font,'',stretch,mask))
+    if front and front['kind']=='script':
+        selected['stroke']=0
+        selected['outline']=None
+    elif front and front['kind']=='display':
+        selected['front_display']=True
+        selected['stroke']=0
+        selected['outline']=None
+        selected['shear']=0.
     if reuse is None and not selected['stroke'] and score<.90:
         # A highly antialiased colored outline may be visible on a local
         # contrast mask even when the direct palette core missed it. Retain
@@ -1424,7 +1491,7 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
 
 def expand_line_for_text(plane, style, text):
     """Add horizontal room only to the render plane, never the source mask."""
-    if style.get('side_bounds'):
+    if style.get('side_bounds') or style.get('front_display') or style.get('front_script'):
         return plane,style
     measured=tight(_letter_band(style['mask']))
     original=tight(glyph_mask(style['font'],plane.line['text']))
@@ -1694,11 +1761,12 @@ def render_span(plane, current, style, start, end, replacement):
                     if (matched>=max(2,area*.17) and area<=core.size*.27) or (small and in_caption):
                         constrained[component]=255
             if np.count_nonzero(constrained)>.65*np.count_nonzero(core):core=constrained
-    core=_letter_band(core)
+    confirmed_front=style.get('front_display') or style.get('front_script')
+    if not confirmed_front:core=_letter_band(core)
     font=face(style['font'],100)
     old_bbox=font.getbbox(plane.line['text'][start:end],anchor='ls')
     new_bbox=font.getbbox(replacement,anchor='ls')
-    layout=style.get('layout')
+    layout=None if confirmed_front else style.get('layout')
     if layout:
         margin=max(2,round(layout['scale']*9))
         estimated_top=round(layout['baseline']+old_bbox[1]*layout['scale'])-t
@@ -1721,6 +1789,12 @@ def render_span(plane, current, style, start, end, replacement):
     # constrained to the complete lexical span, with no rectangular fill.
     radius=max(2,style['stroke']+2,min(6,round(old_h*.095)))
     removal=cv2.dilate(core,np.ones((2*radius+1,2*radius+1),np.uint8))
+    if whole_row and confirmed_front:
+        # A confirmed opaque single-word relief has sides and shadows that
+        # are not the same color as its face. Remove the complete bounded row
+        # instead of leaving behind the original extrusion or terminal glyph.
+        mx=max(radius,round(old_h*.08));my=max(radius,round(old_h*.045))
+        removal[max(0,ly-my):min(core.shape[0],by+my),max(0,lx-mx):min(core.shape[1],rx+mx)]=255
     # A thin outlined caption over a smooth opaque background can lose one
     # edge of a glyph in the selected color cluster. Follow connected edge
     # support inside the observed letter lane before background restoration.
@@ -1902,7 +1976,7 @@ def render_span(plane, current, style, start, end, replacement):
         # A modest uniform width adjustment is applied to the entire row,
         # not just the substituted word. Only a major width shortage
         # makes reducing the source text height necessary.
-        min_horizontal_ratio=.78
+        min_horizontal_ratio=.55 if confirmed_front else .78
         fit_scale=min(1.,(b-t)/max(1,initial_height),
                       available/max(1,natural*min_horizontal_ratio))
     elif whole_row:
@@ -1961,9 +2035,36 @@ def render_span(plane, current, style, start, end, replacement):
     if stroke and style['outline']:
         kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*stroke+1,2*stroke+1))
         outline=cv2.dilate(layer,kernel)
+    extrusion=np.zeros_like(layer)
+    shade=None
+    extrusion_offset=None
+    if whole_row and style.get('front_display'):
+        # Infer the direction and color of the visible side from darker warm
+        # pixels adjacent to a confirmed bright face. Use the same offset for
+        # all new letters to retain the appearance of a solid relief.
+        src=source[:,:,:3].astype(np.int16)
+        warm_side=(src[:,:,0]-src[:,:,2]>18)&(src[:,:,0]>45)&(
+            src[:,:,0]<int(style['fill'][0])*.83)&(core==0)
+        distance=max(3,min(23,round(old_h*.12)))
+        options=[]
+        for dx in (-distance,distance):
+            for dy in (-distance//3,distance//3):
+                moved=cv2.warpAffine(core,np.float32([[1,0,dx],[0,1,dy]]),(core.shape[1],core.shape[0]))>110
+                ring=moved&(core==0)
+                if ring.sum()<8:continue
+                hit=ring&warm_side
+                options.append((float(hit.sum()/ring.sum()),dx,dy,hit))
+        if options:
+            strength,dx,dy,hit=max(options,key=lambda item:item[0])
+            if strength>=.12 and hit.sum()>=12:
+                shade=tuple(int(x) for x in np.median(src[hit],axis=0))
+                extrusion_offset=[dx,dy]
+                for step in np.linspace(0,1,max(abs(dx),abs(dy))+1):
+                    shifted=cv2.warpAffine(layer,np.float32([[1,0,dx*step],[0,1,dy*step]]),(layer.shape[1],layer.shape[0]))
+                    extrusion=np.maximum(extrusion,shifted)
     restored=np.dstack((rgb,alpha))
     image=Image.fromarray(restored,'RGBA')
-    for mask,color in ((outline,style['outline']), (layer,style['fill'])):
+    for mask,color in ((extrusion,shade),(outline,style['outline']), (layer,style['fill'])):
         if color is None or not mask.any():
             continue
         paint=Image.new('RGBA',image.size,(*color,255))
@@ -1971,7 +2072,7 @@ def render_span(plane, current, style, start, end, replacement):
         image=Image.alpha_composite(image,paint)
     warped[t:b,l:r]=np.asarray(image)
     edits=np.zeros((plane.height,plane.width),np.uint8)
-    edits[t:b,l:r]=np.maximum(removal,np.maximum(outline,layer))
+    edits[t:b,l:r]=np.maximum(removal,np.maximum(extrusion,np.maximum(outline,layer)))
     proposed,changed=plane.commit(current,warped,edits)
     if changed is None:
         return None
@@ -1994,5 +2095,6 @@ def render_span(plane, current, style, start, end, replacement):
     evidence['horizontal_scale']=round(target_w/max(1,natural*fit_scale),3)
     evidence['ink_center_shift_px']=round((nt+nb-ly-by)/2.,2)
     evidence['horizontal_padding']=list(plane.horizontal_padding)
+    if extrusion_offset:evidence['extrusion_offset']=extrusion_offset
     return proposed,evidence
 

@@ -182,5 +182,12 @@
     "license": "OFL-1.1",
     "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/amaticsc/AmaticSC-Regular.ttf",
     "sha256": "513a76f96d39a5366bd27c258674aaea35ee51c42b8f3060387f74649ee8c8aa"
+  },
+  {
+    "family": "greatvibes",
+    "file": "GreatVibes-Regular.ttf",
+    "license": "OFL-1.1",
+    "source": "https://raw.githubusercontent.com/google/fonts/main/ofl/greatvibes/GreatVibes-Regular.ttf",
+    "sha256": "8d509802186f1b51572531ecf313e8098f9a5bfdfaca93f0c9b34467f9982d15"
   }
 ]

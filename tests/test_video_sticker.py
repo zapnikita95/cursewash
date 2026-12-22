@@ -347,6 +347,84 @@ class RewriteFrameFactoryTest(unittest.TestCase):
 
 
 class OrdinaryAnimationTests(unittest.TestCase):
+    def test_caption_track_stabilizes_missed_blurred_and_different_font_frames(self):
+        from PIL import ImageFont
+        from video_sticker import censor_animation,make_rewrite_frame_censor
+        font=ImageFont.truetype('C:/Windows/Fonts/ariali.ttf',38)
+        with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as temp:
+            folder=Path(temp);src=folder/'animated.gif';dst=folder/'censored.gif'
+            box=[12,10,205,61]
+            colours=('blue','green','magenta','orange','black')
+            originals=[]
+            for i,colour in enumerate(colours):
+                frame=Image.new('RGB',(220,80),'pink')
+                draw=ImageDraw.Draw(frame)
+                draw.text((17,12),'Пиздец' if i<4 else 'Привет',font=font,fill=colour,stroke_width=2,stroke_fill='black')
+                draw.rectangle((0,72,5+i,77),fill='red')
+                originals.append(frame)
+            originals[0].save(src,save_all=True,append_images=originals[1:],duration=[70,80,90,100,110],loop=0)
+            reports=[]
+            def rewrite(source,destination,**kwargs):
+                i=int(source.stem)-1
+                frame=Image.open(source).convert('RGBA')
+                report={'censored':[],'rewritten':[],'recognized':['Пиздец' if i<4 else 'Привет']}
+                if i in (1,2,3):
+                    draw=ImageDraw.Draw(frame);draw.rectangle(box,fill='pink')
+                    report['censored']=[{'text':'Пиздец','box':box}]
+                    if i!=2:
+                        draw.text((17 if i==1 else 28,12),'Капец',font=font,fill='purple' if i==1 else 'red')
+                        report['rewritten']=[{'text':'Пиздец','replacement':'Капец','box':box,'font':'ariali.ttf'}]
+                report['rewrite_unresolved']=int(i==2)
+                frame.save(destination);reports.append(report);return report
+            diagnostics=[]
+            with patch('rewrite_pipeline.censor_and_rewrite',side_effect=rewrite):
+                report=censor_animation(src,dst,frame_censor=make_rewrite_frame_censor(diagnostic=diagnostics.append))
+            self.assertEqual(report['censored'],4)
+            self.assertEqual(report['rewrite_unresolved'],0)
+            self.assertEqual(report['frames'],5)
+            self.assertEqual(len([e for e in diagnostics if e.get('outcome')=='stabilized']),3)
+            with Image.open(dst) as output,Image.open(src) as decoded_source:
+                reference=None
+                for i in range(5):
+                    output.seek(i);frame=output.convert('RGB')
+                    decoded_source.seek(i);original=decoded_source.convert('RGB')
+                    if i==0:reference=frame.crop(box).tobytes()
+                    if i<4:self.assertEqual(frame.crop(box).tobytes(),reference)
+                    else:
+                        # Re-encoding the GIF palette can round isolated
+                        # antialias colours; a clean title must stay visible.
+                        import numpy as np
+                        delta=np.abs(np.asarray(frame.crop(box)).astype('int16')-np.asarray(original.crop(box)).astype('int16'))
+                        self.assertLess(float(delta.mean()),1.0)
+                        self.assertLess(float(np.mean(delta.max(axis=2)>12)),.01)
+                    self.assertEqual(frame.crop((0,71,10,80)).tobytes(),originals[i].crop((0,71,10,80)).tobytes())
+
+    def test_caption_track_with_no_verified_rewrite_uses_one_blur_and_preserves_cut(self):
+        from PIL import ImageFont
+        from video_sticker import make_rewrite_frame_censor
+        with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as temp:
+            folder=Path(temp);font=ImageFont.truetype('C:/Windows/Fonts/arial.ttf',40)
+            frames=[];outputs=[]
+            for i in range(3):
+                source,destination=folder/f'{i}.png',folder/f'out{i}.png'
+                frame=Image.new('RGBA',(240,90),'white');draw=ImageDraw.Draw(frame)
+                draw.text((10 if i!=2 else 50,12),'Мудак' if i!=2 else 'Класс',font=font,fill='black')
+                draw.rectangle((0,80,3+i,85),fill='red');frame.save(source)
+                frames.append(source);outputs.append(destination)
+            def rewrite(source,destination,**kwargs):
+                frame=Image.open(source).convert('RGBA');report={'censored':[],'rewrite_unresolved':0}
+                if source==frames[1]:
+                    draw=ImageDraw.Draw(frame);draw.rectangle((8,8,165,61),fill='gray')
+                    report={'censored':[{'text':'Мудак','box':[8,8,166,62]}],'rewrite_unresolved':1}
+                frame.save(destination);return report
+            with patch('rewrite_pipeline.censor_and_rewrite',side_effect=rewrite):
+                censor=make_rewrite_frame_censor();reports=[censor(src,dst) for src,dst in zip(frames,outputs)];censor.finalize()
+            self.assertEqual([len(r['censored']) for r in reports],[1,1,0])
+            self.assertEqual([r['rewrite_unresolved'] for r in reports],[1,1,0])
+            with Image.open(outputs[0]) as first,Image.open(outputs[1]) as second:
+                self.assertEqual(first.crop((8,8,166,62)).tobytes(),second.crop((8,8,166,62)).tobytes())
+            self.assertEqual(Image.open(outputs[2]).tobytes(),Image.open(frames[2]).tobytes())
+
     def test_gif_checks_each_frame_and_preserves_playback_timing(self):
         from video_sticker import censor_animation
         with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as temp:

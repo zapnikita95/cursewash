@@ -1092,7 +1092,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                                              'render_route':'local_foreground_layer' if result else 'local_foreground_protected_blur','box':line['box']})
                 emit({'stage':'line_render','outcome':'occluded_geometry','box':line['box']})
             elif plan['edits'] and not plan['unresolved']:
-                plane=LinePlane(original,line,lines)
+                plane=LinePlane(original,line,lines,clip_adjacent_rows=not bool(line.get('front_ink')))
                 # Per-animation reuse of a previously *verified* typeface.
                 # Full recognition and independent output OCR still run on
                 # each distinct frame; current color/contour/mask are inferred.

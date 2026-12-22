@@ -1468,9 +1468,128 @@ def _pronoun_visual_recheck(line,source):
 
 
 def _color_recheck_lines(lines, source):
-    return [_pronoun_visual_recheck(_colored_terminal_recheck(
-            _colored_seam_recheck(_color_line_recheck(line, source),source),source),source)
+    return [_warm_caption_recheck(_cursive_caption_recheck(_pronoun_visual_recheck(_colored_terminal_recheck(
+            _colored_seam_recheck(_color_line_recheck(line, source),source),source),source),source),source)
             for line in lines]
+
+
+def _cursive_caption_recheck(line, source):
+    """Resolve Latin-shaped Cyrillic handwriting with a second script reading."""
+    if len(line['words'])!=1 or line['confidence']>=.82:
+        return line
+    word=line['words'][0]
+    if word['profane'] or not word.get('box') or not re.fullmatch(r'[A-Za-z0-9]{5,12}',word['text']):
+        return line
+    candidate=word['text'].casefold().translate(_CURSIVE_VISUAL).replace('z','з')
+    # In a cursive Cyrillic alphabet the terminal ц has the same bowl as и
+    # and may be split into a second CTC character. Restrict recovery to a
+    # complete hard profanity root confirmed by another OCR family.
+    if not re.fullmatch(r'пиздеи(?:о)?',candidate):return line
+    import cv2,numpy as np
+    from PIL import Image,ImageOps
+    from image_censor import tesseract_ocr
+    l,t,r,b=line['box'];h=b-t
+    if h<12 or r-l<2*h:return line
+    crop=source.crop((max(0,l-round(.08*h)),max(0,t-round(.06*h)),min(source.width,r-round(.025*h)),min(source.height,b+1)))
+    grey=cv2.cvtColor(np.asarray(crop),cv2.COLOR_RGB2GRAY)
+    mask=Image.fromarray(np.uint8(grey<=185)*255).convert('RGB')
+    try:
+        def alias(raw):
+            value=raw.casefold().translate(_CURSIVE_VISUAL).replace('z','з')
+            return re.sub(r'^ну','пи',value)
+        reads={language:[recognize_crop(ImageOps.expand(image,border=8,fill=fill),language=language)[0]
+                         for image,fill in ((mask,255),(crop,0))] for language in ('cyrillic','eslav')}
+        if not all(any(re.fullmatch(r'пиздеи(?:о)?',alias(raw)) for raw in variants) for variants in reads.values()):return line
+        independent=[]
+        for variant,fill in ((crop,0),(mask,255)):
+            for psm in ('7','13'):
+                independent.extend(w['text'].casefold() for w in tesseract_ocr(
+                    ImageOps.expand(variant,border=10,fill=fill),psm=psm,include_glyphs=False))
+        if not any(re.search(r'пизде',text) for text in independent):return line
+    except (LineOCRError,OSError,RuntimeError):return line
+    resolved=dict(word,normalized='пиздец',profane=True,contextual_correction='cursive_script_consensus')
+    return dict(line,words=[resolved],uncertain=True,contextual_correction='cursive_script_consensus')
+
+
+def _warm_caption_recheck(line, source):
+    """Confirm and localize warm-colored opaque text separately from its shadows."""
+    if len(line['words'])!=1 or not line['words'][0]['profane']:
+        return line
+    import cv2,numpy as np
+    from PIL import Image,ImageOps
+    l,t,r,b=line['box'];h=b-t;w=r-l
+    if h<26 or w<1.6*h:return line
+    word=line['words'][0];old=normalize_token(word['normalized'])
+    if not re.fullmatch(r'[а-я]{3,24}',old):return line
+    local=np.asarray(source.crop((l,t,r,b))).astype(np.int16)
+    if local.size==0:return line
+    warm=(local[:,:,0]-local[:,:,2]>23)&(local[:,:,0]>80)&(local[:,:,1]>45)
+    dark=float(np.mean(local.max(axis=2)<48))
+    # A thin, colored script on a dark field is a solid fill, not a hollow
+    # dark glyph with a golden border. Require actual OCR support for the mask.
+    if dark>.65 and .025<=warm.mean()<=.30:
+        mask=Image.fromarray(np.uint8(~warm)*255).convert('RGB')
+        try:
+            reads=[recognize_crop(ImageOps.expand(mask,border=8,fill=255),language=lang)
+                   for lang in ('cyrillic','eslav')]
+        except LineOCRError:return line
+        if all(normalize_token(re.sub(r'[^а-яё]','',text.casefold()))==old and confidence>=.55 for text,confidence in reads):
+            return dict(line,front_ink={'kind':'script','red':80,'green':45,'chroma':23,'box':[l,t,r,b]})
+    # The expensive extra reads apply only to large, bright warm foregrounds
+    # with a strongly bounded source word (including extruded lettering).
+    bright=(local[:,:,0]>170)&(local[:,:,1]>105)&(local[:,:,0]-local[:,:,2]>23)
+    if h<65 or bright.mean()<.11:return line
+    x1=max(0,l-round(.10*h));y1=max(0,t-round(.10*h))
+    x2=min(source.width,r+round(.65*h));y2=min(source.height,b+round(.06*h))
+    rgb=np.asarray(source.crop((x1,y1,x2,y2))).astype(np.int16)
+    results={};geometry={}
+    for rr,gg in ((170,105),(190,125)):
+        ink=(rgb[:,:,0]>rr)&(rgb[:,:,1]>gg)&(rgb[:,:,0]-rgb[:,:,2]>23)
+        _,labels,stats,_=cv2.connectedComponentsWithStats(ink.astype(np.uint8),8)
+        keep=[i for i,(cx,cy,cw,ch,area) in enumerate(stats[1:],1)
+              if ch>=h*.22 and cw<=rgb.shape[1]*.70 and area>=h*h*.007]
+        if len(keep)<2:continue
+        med=np.median(stats[keep,1]+stats[keep,3]);height=np.median(stats[keep,3])
+        keep=[i for i in keep if abs(stats[i,1]+stats[i,3]-med)<=.35*height]
+        if len(keep)<2:continue
+        yy,xx=np.where(np.isin(labels,keep))
+        box=[int(xx.min()),int(yy.min()),int(xx.max()+1),int(yy.max()+1)]
+        if box[2]-box[0]<w*.60 or box[3]-box[1]<h*.30:continue
+        if box[0]+x1>l+w*.30 or box[2]+x1<r-w*.32:continue
+        margin=round(h*.10)
+        bounds=(max(0,box[0]-margin),max(0,box[1]-margin),min(rgb.shape[1],box[2]+margin),min(rgb.shape[0],box[3]+margin))
+        mask=Image.fromarray(np.uint8(~ink)*255).convert('RGB')
+        geometry[(rr,gg)]=[box[0]+x1,box[1]+y1,box[2]+x1,box[3]+y1]
+        for layout,picture in (('tight',mask.crop(bounds)),('full',mask)):
+            for lang in ('cyrillic','eslav'):
+                try:text,confidence=recognize_crop(ImageOps.expand(picture,border=8,fill=255),language=lang)
+                except LineOCRError:continue
+                key=normalize_token(text.strip())
+                if confidence<.50 or not re.fullmatch(r'[а-я]{3,24}',key):continue
+                if len(key)==len(old)+1 and geometry[(rr,gg)][2]>r+h*.08:
+                    changed=[{a,b} for a,b in zip(key[:-1],old) if a!=b]
+                    if len(changed)<=1 and all(pair in ({'ш','п'},{'и','й'}) for pair in changed):
+                        key=old+key[-1]
+                if not is_profanity(key):continue
+                if not (key==old or key.startswith(old) and len(key)==len(old)+1):continue
+                results.setdefault(key,[]).append((lang,confidence,rr,gg,layout,text.strip()))
+    winners=[(key,reads) for key,reads in results.items() if len({r[0] for r in reads})==2]
+    if len(winners)!=1:return line
+    key,reads=winners[0]
+    # More selective face mask separates the front from the warm extrusion.
+    best=max(reads,key=lambda row:(row[2],row[1]))
+    rr,gg=best[2:4];front=geometry[(rr,gg)]
+    text=key.upper() if best[5].isupper() or line['text'].isupper() else key
+    a,u,c,v=front
+    # Keep a small source margin for antialiasing and the physical side face.
+    margin=max(4,round((v-u)*.055));box=[max(0,a-margin),max(0,u-margin),min(source.width,c+margin),min(source.height,v+margin)]
+    x,y,xr,yb=box
+    resolved=_make_line(text,[[x,y],[xr,y],[xr,yb],[x,yb]],max(line['confidence'],best[1]),[],source.width,source.height,1,1,'warm_face_consensus')
+    if resolved is None:return line
+    resolved['front_ink']={'kind':'display','red':rr,'green':gg,'chroma':23,'box':front}
+    resolved['alternatives']=[*line.get('alternatives',[]),{'text':line['text'],'confidence':line['confidence'],'engine':line['engine']}]
+    resolved['contextual_correction']='warm_face_consensus'
+    return resolved
 
 
 def recognize_lines(image) -> list[dict]:

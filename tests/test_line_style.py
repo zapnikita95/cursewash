@@ -35,6 +35,17 @@ def caption():
 
 
 class LineStyleTests(unittest.TestCase):
+    def test_calligraphic_swatch_does_not_choose_block_or_casual_faces(self):
+        from line_style import _calligraphic_face, glyph_mask
+        catalog=fonts()
+        if 'GreatVibes-Regular.ttf' not in catalog or 'RussoOne-Regular.ttf' not in catalog:
+            self.skipTest('font assets are unavailable')
+        text='Похуй...'
+        choice=_calligraphic_face(glyph_mask('GreatVibes-Regular.ttf',text),text,catalog)
+        self.assertIsNotNone(choice)
+        self.assertEqual(choice[0],'GreatVibes-Regular.ttf')
+        self.assertIsNone(_calligraphic_face(glyph_mask('RussoOne-Regular.ttf',text),text,catalog))
+
     def test_terminal_ink_recovery_requires_cell_and_backdrop_evidence(self):
         from line_style import _recover_terminal_ink
         core=np.zeros((60,180),np.uint8)

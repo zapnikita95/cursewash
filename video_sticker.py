@@ -335,11 +335,233 @@ class _AnimationStyleCache(dict):
             self.pop(oldest)
 
 
+def _caption_box(record,size):
+    box=record.get('box') if isinstance(record,dict) else None
+    if not isinstance(box,(list,tuple)) or len(box)!=4:return None
+    import math
+    try:
+        left,top,right,bottom=map(float,box)
+        if not all(map(math.isfinite,(left,top,right,bottom))):return None
+        left,top=max(0,math.floor(left)),max(0,math.floor(top))
+        right,bottom=min(size[0],math.ceil(right)),min(size[1],math.ceil(bottom))
+    except (ValueError,TypeError,OverflowError):return None
+    return (left,top,right,bottom) if right-left>=8 and bottom-top>=8 else None
+
+
+def _caption_overlap(a,b):
+    intersection=max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
+    return intersection/max(1,min((a[2]-a[0])*(a[3]-a[1]),(b[2]-b[0])*(b[3]-b[1])))
+
+
+def _caption_identity(text):
+    from line_ocr import normalize_profanity
+    return ''.join(char for char in normalize_profanity(str(text)).casefold() if char.isalnum())
+
+
+def _caption_features(pixels):
+    import cv2
+    import numpy as np
+    gray=cv2.cvtColor(pixels,cv2.COLOR_RGBA2GRAY)
+    gray=cv2.GaussianBlur(gray,(3,3),0)
+    # High contrast outlines survive changes in the fill colour of animated
+    # lettering. The lower threshold checks the fine strokes as well.
+    edges=[cv2.Canny(gray,threshold//2,threshold)>0 for threshold in (50,100)]
+    expanded=[cv2.dilate(edge.astype(np.uint8),np.ones((5,5),np.uint8))>0 for edge in edges]
+    return pixels,edges,expanded
+
+
+def _same_caption(reference,candidate):
+    """Strict same-position visual evidence, not a match by text alone."""
+    import numpy as np
+    original,edges,expanded=reference
+    current,current_edges,current_expanded=candidate
+    if original.shape!=current.shape:return False
+    delta=np.abs(original.astype(np.int16)-current.astype(np.int16))
+    colour_delta=float(np.mean(delta[:,:,:3]))
+    if colour_delta>28 or float(np.mean(delta[:,:,3]>20))>.01:return False
+    # A stable border excludes a caption crossing onto different artwork.
+    border=max(1,min(original.shape[:2])//12)
+    rim=np.concatenate((delta[:border,:,:3].ravel(),delta[-border:,:,:3].ravel(),
+                        delta[:,:border,:3].ravel(),delta[:,-border:,:3].ravel()))
+    if float(np.mean(rim))>13:return False
+    for old,new,old_dilated,new_dilated,threshold in zip(edges,current_edges,expanded,current_expanded,(.76,.86)):
+        old_count,new_count=int(old.sum()),int(new.sum())
+        if min(old_count,new_count)<max(12,old.size*.012) or not .55<=new_count/old_count<=1.8:return False
+        if colour_delta>19:threshold=max(threshold,.94)
+        if (np.count_nonzero(old&new_dilated)/old_count<threshold
+                or np.count_nonzero(new&old_dilated)/new_count<threshold):return False
+    # Do not let a large unchanged portion of a phrase hide the replacement
+    # of a whole word in one local part of the title.
+    old,new,old_dilated,new_dilated=edges[-1],current_edges[-1],expanded[-1],current_expanded[-1]
+    step=max(8,old.shape[1]//6)
+    for start in range(0,old.shape[1],step):
+        part=slice(start,start+step)
+        before,after=old[:,part],new[:,part]
+        if max(before.sum(),after.sum())<30:continue
+        if (np.count_nonzero(before&new_dilated[:,part])/max(1,before.sum())<.65
+                or np.count_nonzero(after&old_dilated[:,part])/max(1,after.sum())<.65):return False
+    return True
+
+
+class _AnimationCaptionStabilizer:
+    """Stabilize confirmed, stationary captions after all frames are read.
+
+    A continuous visual track is required in the *original* frames. This
+    lets a verified replacement cover OCR misses on either side while leaving
+    new captions, motion and changing artwork to the regular per-frame OCR.
+    """
+    def __init__(self):
+        self.frames=[]
+        self.output_identities=[]
+        self.finished=False
+
+    def remember(self,source,destination,report,size,*,output_identity=None):
+        self.frames.append((source,destination,report,size))
+        # Exact RGBA cache hits already carry the verified output bytes and
+        # need no second structural comparison in an otherwise identical run.
+        self.output_identities.append(output_identity if output_identity is not None else destination)
+
+    @staticmethod
+    def _observations(report,size):
+        # A whole-row renderer may report the same box for multiple words.
+        # Collect them as one region so nothing is partially overwritten.
+        groups={}
+        for record in report.get('censored',[]):
+            box=_caption_box(record,size)
+            if box is None:continue
+            groups.setdefault(box,[]).append(record)
+        result=[]
+        for box,records in groups.items():
+            identities=frozenset(_caption_identity(x.get('text','')) for x in records)
+            if not all(identities):continue
+            rewrites=[r for r in report.get('rewritten',[])
+                      if _caption_box(r,size) is not None and _caption_overlap(box,_caption_box(r,size))>=.8
+                      and _caption_identity(r.get('text','')) in identities]
+            verified=all(any(_caption_identity(r.get('text',''))==identity and r.get('replacement')
+                             for r in rewrites) for identity in identities)
+            result.append({'box':box,'identity':identities,'records':records,
+                           'rewritten':rewrites,'verified':verified})
+        return result
+
+    @staticmethod
+    def _conflicting_clean_read(report,anchor):
+        # A standalone, known clean word in this frame is affirmative
+        # evidence of a possible caption change, not merely an OCR miss.
+        readings=report.get('recognized') or []
+        if len(readings)!=1 or not isinstance(readings[0],str):return False
+        text=readings[0].strip()
+        if not text.isalpha() or _caption_identity(text) in anchor['identity']:return False
+        from russian_profanity import is_profanity
+        if is_profanity(text):return False
+        from line_ocr import _known_word
+        return _known_word(text)
+
+    @staticmethod
+    def _transfer_report(report,box,donor,donor_frame,recipient_frame,size):
+        import copy
+        def outside(record):
+            record_box=_caption_box(record,size)
+            return record_box is None or _caption_overlap(record_box,box)<.8
+        current=report.get('censored',[])
+        rendered=report.get('rewritten',[])
+        retained=[r for r in current if outside(r)]
+        retained_rewrites=[r for r in rendered if outside(r)]
+        records=copy.deepcopy(donor['records'])
+        rewritten=copy.deepcopy(donor['rewritten']) if donor['verified'] else []
+        for record in rewritten:record['temporal_source_frame']=donor_frame+1
+        from rewrite_pipeline import unresolved_rewrite_count
+        unresolved=unresolved_rewrite_count(report)
+        old_pending=max(0,len(current)-len(retained)-len(rendered)+len(retained_rewrites))
+        report['rewrite_unresolved']=max(0,unresolved-old_pending)+max(0,len(records)-len(rewritten))
+        report['censored']=retained+records
+        report['rewritten']=retained_rewrites+rewritten
+        diagnostic=report.setdefault('rewrite_diagnostics',{})
+        if isinstance(diagnostic,dict):
+            diagnostic['detected']=len(report['censored'])
+            diagnostic['rewritten']=len(report['rewritten'])
+        report.setdefault('temporal_tracks',[]).append({'source_frame':donor_frame+1,'frame':recipient_frame+1,
+                              'box':list(box),'mode':'verified_rewrite' if donor['verified'] else 'blur'})
+
+    def finalize(self,diagnostic=None):
+        if self.finished:return
+        self.finished=True
+        if len(self.frames)<2 or len(set(self.output_identities))==1:return
+        import numpy as np
+        from functools import lru_cache
+        observations=[self._observations(report,size) for _,_,report,size in self.frames]
+        claimed=[set() for _ in self.frames]
+        committed=[[] for _ in self.frames]
+
+        @lru_cache(maxsize=4)
+        def source_pixels(index):
+            with Image.open(self.frames[index][0]) as image:return np.asarray(image.convert('RGBA')).copy()
+
+        def intersecting(index,box):
+            return [(j,item) for j,item in enumerate(observations[index])
+                    if _caption_overlap(box,item['box'])>=.7]
+
+        for index,entries in enumerate(observations):
+            for entry_index,anchor in enumerate(entries):
+                if entry_index in claimed[index]:continue
+                box=anchor['box'];left,top,right,bottom=box
+                if any(_caption_overlap(box,prior)>0 for prior in committed[index]):continue
+                reference=_caption_features(source_pixels(index)[top:bottom,left:right])
+                members={index:(entry_index,anchor)}
+                for step in (-1,1):
+                    candidate=index+step
+                    while 0<=candidate<len(self.frames):
+                        if any(_caption_overlap(box,prior)>0 for prior in committed[candidate]):break
+                        hits=intersecting(candidate,box)
+                        if len(hits)>1 or any(j in claimed[candidate] or item['identity']!=anchor['identity'] for j,item in hits):break
+                        if not hits and self._conflicting_clean_read(self.frames[candidate][2],anchor):break
+                        if self.frames[candidate][3]!=self.frames[index][3]:break
+                        if not _same_caption(reference,_caption_features(source_pixels(candidate)[top:bottom,left:right])):break
+                        members[candidate]=hits[0] if hits else None
+                        candidate+=step
+                if len(members)<2:continue
+                if len({self.output_identities[i] for i in members})==1:continue
+                detected=[(i,item) for i,hit in members.items() if hit for _,item in [hit]]
+                # Prefer a complete independently verified rewrite. Never
+                # promote an unverified partial replacement to the track.
+                donors=[(i,item) for i,item in detected if item['verified']]
+                if not donors:donors=[(i,item) for i,item in detected if not item['rewritten']]
+                if not donors:continue
+                donor_frame,donor=donors[0]
+                # The patch includes the original and new render footprints
+                # for the same source caption. It must not swallow a separate
+                # nearby detection even if its bounding box touches this one.
+                patch=(min(item['box'][0] for _,item in detected),min(item['box'][1] for _,item in detected),
+                       max(item['box'][2] for _,item in detected),max(item['box'][3] for _,item in detected))
+                if any(any(j!=members[i][0] and _caption_overlap(patch,item['box'])>0
+                               for j,item in enumerate(observations[i])) if members[i] else
+                       any(_caption_overlap(patch,item['box'])>0 for item in observations[i])
+                       for i in members):continue
+                dl,dt,dr,db=patch
+                expanded_reference=_caption_features(source_pixels(donor_frame)[dt:db,dl:dr])
+                if (patch!=box or donor_frame!=index) and any(
+                        not _same_caption(expanded_reference,_caption_features(source_pixels(i)[dt:db,dl:dr]))
+                        for i in members if i!=donor_frame):continue
+                with Image.open(self.frames[donor_frame][1]) as image:stable=image.convert('RGBA').crop(patch)
+                for i,hit in members.items():
+                    if hit:claimed[i].add(hit[0])
+                    committed[i].append(patch)
+                    if i==donor_frame:continue
+                    _,destination,report,size=self.frames[i]
+                    with Image.open(destination) as image:output=image.convert('RGBA')
+                    output.paste(stable,(dl,dt));output.save(destination)
+                    self._transfer_report(report,patch,donor,donor_frame,i,size)
+                    if diagnostic:diagnostic({'stage':'animation_caption','outcome':'stabilized',
+                        'frame':i+1,'source_frame':donor_frame+1,'mode':'rewrite' if donor['verified'] else 'blur',
+                        'box':list(patch),'ocr_missing':hit is None})
+        source_pixels.cache_clear()
+
+
 def make_rewrite_frame_censor(progress=None,diagnostic=None):
     """Reuse successful proposals and identical frames only within one job."""
     from collections import OrderedDict
     import copy, hashlib
     proposal_cache = {}; style_cache = _AnimationStyleCache(); frame_cache = OrderedDict(); frame_index = 0
+    stabilizer=_AnimationCaptionStabilizer()
     def censor(source, destination):
         nonlocal frame_index
         frame_index += 1
@@ -363,6 +585,7 @@ def make_rewrite_frame_censor(progress=None,diagnostic=None):
                 shutil.copyfile(cached,destination)
                 result=copy.deepcopy(report)
                 result['source']=str(source);result['output']=str(destination)
+                stabilizer.remember(source,destination,result,rgba.size,output_identity=cached)
                 return result
 
         # During a graceful update the running bot may still hold the previous
@@ -380,8 +603,22 @@ def make_rewrite_frame_censor(progress=None,diagnostic=None):
             not any(diagnostics.get(k,0) for k in ('unlocated','no_candidate','render_hold','verify_hold','exceptions'))):
             frame_cache[digest]=(destination.resolve(),copy.deepcopy(result))
             if len(frame_cache)>192:frame_cache.popitem(last=False)
+        stabilizer.remember(source,destination,result,rgba.size,output_identity=destination.resolve())
         return result
+    censor.finalize=lambda:stabilizer.finalize(diagnostic)
     return censor
+
+
+def _finish_frame_censor(frame_censor,reports):
+    # Custom/test/default frame censors keep their existing single-pass path.
+    finalize=getattr(frame_censor,'finalize',None)
+    if callable(finalize):finalize()
+    from rewrite_pipeline import unresolved_rewrite_count
+    censored=0
+    for report in reports:
+        regions=report.get('censored',[])
+        censored+=len(regions) if isinstance(regions,list) else int(regions)
+    return censored,sum(unresolved_rewrite_count(report) for report in reports)
 
 
 def censor_video_sticker(source, destination, *, frame_censor=censor_image, max_output_bytes=MAX_BYTES, progress=None):
@@ -400,14 +637,13 @@ def censor_video_sticker(source, destination, *, frame_censor=censor_image, max_
         if len(frames) != expected: raise RuntimeError('Not all source frames were decoded.')
         outdir = tmp / 'processed'
         outdir.mkdir()
-        censored_count = 0; rewrite_unresolved = 0
-        from rewrite_pipeline import unresolved_rewrite_count
+        reports=[]
         for index, frame in enumerate(frames, 1):
             result = _censor_frame(frame, outdir / frame.name, frame_censor)
             if not (outdir / frame.name).is_file(): raise RuntimeError('A frame was not processed.')
-            censored_count += len(result.get('censored', []))
-            rewrite_unresolved += unresolved_rewrite_count(result)
+            reports.append(result)
             if progress is not None: progress(index, expected)
+        censored_count,rewrite_unresolved=_finish_frame_censor(frame_censor,reports)
         staged = tmp / 'result.webm'
         fit = False
         cadence=fps if fixed else Fraction(1000,max(34,round(tail*1000)))
@@ -494,17 +730,16 @@ def censor_tgs_sticker(source, destination, *, frame_censor=censor_image, max_ou
                 raise ValueError('TGS must be at 30 or 60 fps and at most 3 seconds.')
             frame_count = round(duration * fps)
             if frame_count < 1 or frame_count > 180: raise ValueError('TGS frame count is invalid.')
-            masked = 0; rewrite_unresolved = 0
-            from rewrite_pipeline import unresolved_rewrite_count
+            reports=[]
             for i in range(frame_count):
                 src = original / f'{i+1:04d}.png'
                 dst = processed / f'{i+1:04d}.png'
                 animation.render_pillow_frame(i).save(src)
                 report = _censor_frame(src, dst, frame_censor)
                 if not dst.is_file(): raise RuntimeError('A TGS frame was not processed.')
-                masked += len(report.get('censored', []))
-                rewrite_unresolved += unresolved_rewrite_count(report)
+                reports.append(report)
                 if progress is not None: progress(i + 1, frame_count)
+        masked,rewrite_unresolved=_finish_frame_censor(frame_censor,reports)
         staged = temp / 'result.webm'
         fit = False
         for crf in (30, 40, 50):
@@ -550,7 +785,6 @@ def censor_animation(source,destination,*,frame_censor=censor_image,progress=Non
     ext=source.suffix.lower()
     if ext not in ('.gif','.mp4') or destination.suffix.lower()!=ext:
         raise ValueError('Animation format must be GIF or MP4.')
-    from rewrite_pipeline import unresolved_rewrite_count
     with tempfile.TemporaryDirectory(prefix='animation-',dir=str(destination.parent)) as tmp:
         tmp=Path(tmp); original=tmp/'source'; original.mkdir(); processed=tmp/'processed';processed.mkdir()
         durations=[];loop=None;fps=None
@@ -581,13 +815,13 @@ def censor_animation(source,destination,*,frame_censor=censor_image,progress=Non
         if not 0<duration<=30.1:raise ValueError('Animation duration exceeds 30 seconds.')
         frames=sorted(original.glob('*.png'))
         if len(frames)!=count:raise RuntimeError('Not all animation frames were decoded.')
-        masked=0; unresolved=0
+        reports=[]
         for index,frame in enumerate(frames,1):
             out=processed/frame.name; result=_censor_frame(frame,out,frame_censor)
             if not out.is_file():raise RuntimeError('A frame was not processed.')
-            number=result.get('censored',[]);masked+=len(number) if isinstance(number,list) else int(number)
-            unresolved+=unresolved_rewrite_count(result)
+            reports.append(result)
             if progress:progress(index,count)
+        masked,unresolved=_finish_frame_censor(frame_censor,reports)
         staged=tmp/('result'+ext)
         if ext=='.gif':
             # Pillow composites source frames above and may combine identical

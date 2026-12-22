@@ -33,6 +33,41 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_cursive_alias_requires_cyrillic_and_independent_confirmation(self):
+        source=Image.new('RGB',(500,300),'white')
+        line=sample('nuzgeuo',confidence=.71)
+        read=('nuzgeuo',.78)
+        with patch.object(ocr,'recognize_crop',return_value=read), \
+             patch('image_censor.tesseract_ocr',return_value=[{'text':'пиздец'}]):
+            corrected=ocr._cursive_caption_recheck(line,source)
+        self.assertEqual(corrected['words'][0]['normalized'],'пиздец')
+        self.assertTrue(corrected['words'][0]['profane'])
+        self.assertEqual(corrected['words'][0]['box'],line['words'][0]['box'])
+        self.assertEqual(corrected['text'],'nuzgeuo')
+        with patch.object(ocr,'recognize_crop',return_value=read), \
+             patch('image_censor.tesseract_ocr',return_value=[{'text':'письмо'}]):
+            self.assertIs(ocr._cursive_caption_recheck(line,source),line)
+        clean=sample('therefore',confidence=.70)
+        with patch.object(ocr,'recognize_crop') as recognize:
+            self.assertIs(ocr._cursive_caption_recheck(clean,source),clean)
+            recognize.assert_not_called()
+
+    def test_warm_relief_recovers_confirmed_terminal_and_extends_geometry(self):
+        from PIL import ImageDraw
+        source=Image.new('RGB',(350,200),(76,37,20))
+        draw=ImageDraw.Draw(source)
+        for x in (24,62,100,138,196):
+            draw.rectangle((x,30,x+25,110),fill=(240,180,120))
+        line=ocr._make_line('ШЛЮХ',polygon(20,20,180,105),.75,[],350,200,1,1,'fake')
+        with patch.object(ocr,'recognize_crop',return_value=('ШЛЮХИ',.84)):
+            result=ocr._warm_caption_recheck(line,source)
+        self.assertEqual(result['text'],'ШЛЮХИ')
+        self.assertEqual(result['front_ink']['kind'],'display')
+        self.assertGreater(result['box'][2],line['box'][2]+15)
+        with patch.object(ocr,'recognize_crop',side_effect=lambda *a,language,**k:
+                          ('ШЛЮХИ',.84) if language=='cyrillic' else ('СЛОВО',.90)):
+            self.assertIs(ocr._warm_caption_recheck(line,source),line)
+
     def test_stretched_interjection_and_fused_pronouns_keep_all_source_offsets(self):
         from line_semantic import plan_edits
         for original,expected in (('БЛЯЯЯ БРАТАН','БЛИН БРАТАН'),
