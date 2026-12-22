@@ -252,28 +252,43 @@ class LineSemanticTests(unittest.TestCase):
         self.assertFalse(result[0]['unresolved'])
 
     def test_valid_model_negative_cache_is_bounded_and_context_specific(self):
+        from unittest.mock import patch
         calls=[]
         def runner(prompt,timeout):
             calls.append(prompt)
             return {'text':'{"1":[]}'}
         cache={}
-        for _ in range(4):
-            result=plan_edits([line('тебя ебать')],runner=runner,proposal_cache=cache)[0]
-            self.assertTrue(result['unresolved'])
-        self.assertEqual(len(calls),2)
-        plan_edits([line('меня ебать')],runner=runner,proposal_cache=cache)
-        self.assertEqual(len(calls),3)
+        with patch('line_semantic._known_contextual',return_value=None):
+            for _ in range(4):
+                result=plan_edits([line('мне похуй')],runner=runner,proposal_cache=cache)[0]
+                self.assertTrue(result['unresolved'])
+            self.assertEqual(len(calls),2)
+            plan_edits([line('ему похуй')],runner=runner,proposal_cache=cache)
+            self.assertEqual(len(calls),3)
 
     def test_transport_failure_is_not_cached_as_a_valid_model_hold(self):
+        from unittest.mock import patch
         calls=[]
         def runner(prompt,timeout):
             calls.append(prompt)
             raise RuntimeError('unavailable')
         cache={}
-        for _ in range(3):
-            self.assertTrue(plan_edits([line('тебя ебать')],runner=runner,proposal_cache=cache)[0]['unresolved'])
+        with patch('line_semantic._known_contextual',return_value=None):
+            for _ in range(3):
+                self.assertTrue(plan_edits([line('мне похуй')],runner=runner,proposal_cache=cache)[0]['unresolved'])
         self.assertEqual(len(calls),3)
         self.assertFalse(cache)
+
+    def test_unknown_role_is_held_without_batch_or_full_line_model_call(self):
+        from unittest.mock import Mock
+        runner=Mock(return_value={'text':'{"1":"обнять"}'})
+        result=plan_edits([line('тебя ебать блядь')],runner=runner)[0]
+        self.assertTrue(result['unresolved'])
+        runner.assert_not_called()
+
+    def test_indifference_uses_the_preposition_from_the_following_row(self):
+        result=plan_edits([line('мне похуй'),line('на это')],allow_model=False)
+        self.assertEqual([x['expected'] for x in result],['мне плевать','на это'])
 
     def test_clean_neighbor_spacing_restored_when_row_is_rendered(self):
         from line_semantic import apply_line_edits

@@ -9,11 +9,11 @@ from __future__ import annotations
 import json
 import re
 
-from censor_rewrite import _known_checker, _morph, run_local_model, validate_draft, propose_rewrite
+from censor_rewrite import _known_checker, _morph, run_local_model, validate_draft, propose_rewrite, validate_phrase_preservation
 from rewrite_policy import (
     _approved_fallback, _case_like, guarded_model_replacement, trusted_replacement,
     _noun_intent, _noun_inflected, _attack_intent, _attack_fallback,
-    _is_blya_interjection, _partial_final_blya, _split_merged_token,
+    _is_blya_interjection, _partial_final_blya, _split_merged_token, _discourse_contract, model_semantic_supported,
 )
 from russian_profanity import profanity_spans
 
@@ -249,6 +249,13 @@ def _known_contextual(local, full, target, local_start, full_start):
     if re.fullmatch(r'\s*пизда[!?….,]*\s*',local,re.I):
         return {'replacement':_case_like('блин',target),'basis':'contextual_fallback'}
     morph = _morph()
+    local_contract=_discourse_contract(target.casefold().replace('ё','е'),local[:local_start],local[local_start+len(target):],morph)
+    if (local_contract and local_contract[2] is not None
+            and local_contract[0] in {'question_semantic_class','dismissal_semantic_class','emphasis_semantic_class'}
+            and re.search(r'[а-яё]',local[:local_start]+local[local_start+len(target):],re.I)):
+        replacement=_approved_fallback(local,target,local_start,morph)
+        if replacement and _clean_choice(target,replacement):
+            return {'replacement':_case_like(replacement,target),'basis':'contextual_fallback'}
     # Prefer the line's own complete nominal predicate (e.g. «я флексер»)
     # to an unrelated following line when distinguishing a filler from a noun.
     if _is_blya_interjection(target.casefold().replace('ё','е'),local[:local_start],local[local_start+len(target):],morph):
@@ -363,6 +370,7 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
     output = [{'line': i, 'expected': str(line.get('text', '')), 'edits': [], 'unresolved': []}
               for i, line in enumerate(lines)]
     tasks = []
+    unsupported_lines=set()
     used_nouns={}
 
     def add_edit(i, target, choice):
@@ -508,8 +516,12 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                 if isinstance(proposal_cache, dict):
                     proposal_cache[key] = choice
             else:
-                if _partial_final_blya(token):
+                if (_partial_final_blya(token)
+                    or not model_semantic_supported(context,token,offset,_morph())):
                     output[i]['unresolved'].append(target['word'])
+                    unsupported_lines.add(i)
+                    if diagnostic:
+                        diagnostic({'stage':'semantic_batch','outcome':'held','reason':'unverified_semantics'})
                 else:
                     tasks.append(dict(target, id=str(len(tasks) + 1), line=i, context=context, key=key))
 
@@ -544,7 +556,7 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                     _cache_miss(proposal_cache,task['key'])
 
     for i,result in enumerate(output):
-        if (result['unresolved'] and allow_model and not lines[i].get('uncertain',False)
+        if (result['unresolved'] and allow_model and i not in unsupported_lines and not lines[i].get('uncertain',False)
                 and len(canonical_lines[i])<180 and len(prepared[i][1])>=2
                 and not any(_partial_final_blya(str(w.get('normalized') or w['text'])) for w in result['unresolved'])):
             key=('whole_line',canonical_lines[i],full[:500])
@@ -560,7 +572,7 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                         proposal_cache[key]={'whole_text':whole['text']}
                     elif whole.get('status')=='hold' and whole.get('text'):
                         _cache_miss(proposal_cache,key)
-                if whole.get('status')=='candidate':
+                if whole.get('status')=='candidate' and not validate_phrase_preservation(canonical_lines[i],whole['text']):
                     replacement=whole['text']
                     result['edits']=[{'start':0,'end':len(lines[i]['text']),
                         'replacement':_case_like(replacement,lines[i]['text']),'basis':'contextual_full_line',

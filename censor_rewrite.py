@@ -77,23 +77,48 @@ def validate_phrase_preservation(source,candidate):
  # semantic classes used by the production word-level path. This prevents
  # a full-sentence draft from passing merely because surrounding words match.
  try:
-  from rewrite_policy import _praise_form,_praise_matching,_attack_intent,_attack_matching,_noun_intent,_noun_matching
-  morph=_morph()
+  from rewrite_policy import guarded_model_replacement,_normal
  except (ImportError,RuntimeError,OSError):
+  return ['semantic_unavailable']
+ def checked_replacement(match,replacement):
+  token=match.group().casefold()
+  events=[]
+  selected=guarded_model_replacement(source,token,
+     proposer=lambda *args: {'candidates':[{'replacement':replacement,'reasons':[]}]},
+     allow_fallback=False,diagnostic=events.append)
+  if not selected or _normal(selected['replacement'])!=_normal(replacement):
+   reasons=[reason for event in events for reason in event.get('rejection_codes',[])]
+   return reasons or ['unverified_semantics']
   return []
+
  anchors=[(-1,-1)]+[(index,destination_index) for index,destination_index in alignment.items()]+[(len(source_words),len(destination_words))]
  for (source_left,destination_left),(source_right,destination_right) in zip(anchors,anchors[1:]):
-  if source_right-source_left!=2:continue
-  match=source_words[source_left+1]
-  token=match.group().casefold()
-  if not profanity_spans(token):continue
-  replacement=' '.join(destination_words[destination_left+1:destination_right])
-  praise=_praise_form(token,source[:match.start()],morph)
-  if praise and not _praise_matching(replacement,praise,morph):return ['praise_semantic_class_or_form']
-  attack=_attack_intent(source,token,match.start(),morph)
-  if attack and not _attack_matching(replacement,attack,morph):return ['attack_semantic_class_or_form']
-  noun=_noun_intent(token,source[:match.start()],source[match.end():],morph)
-  if noun and not _noun_matching(replacement,noun,morph):return ['noun_semantic_class_or_form']
+  source_count=source_right-source_left-1
+  destination_count=destination_right-destination_left-1
+  if source_count==0:
+   if destination_count:return ['invented_clean_context']
+   continue
+  if source_count>1:
+   # Find a unique monotone alignment with up to three candidate words per
+   # target. All individual substitutions must pass the same semantic gate.
+   # Memoization bounds the search; this never calls the model.
+   from functools import lru_cache
+   @lru_cache(maxsize=None)
+   def align(i,j):
+    if i==source_right:return int(j==destination_right)
+    remaining=source_right-i
+    available=destination_right-j
+    if not remaining<=available<=3*remaining:return 0
+    count=0
+    for end in range(j+1,min(destination_right,j+3)+1):
+     if not checked_replacement(source_words[i],' '.join(destination_words[j:end])):
+      count+=align(i+1,end)
+      if count>1:return 2
+    return count
+   if align(source_left+1,destination_left+1)!=1:return ['unverified_adjacent_targets']
+   continue
+  reasons=checked_replacement(source_words[source_left+1],' '.join(destination_words[destination_left+1:destination_right]))
+  if reasons:return reasons
  return []
 
 

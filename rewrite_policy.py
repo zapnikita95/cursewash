@@ -367,6 +367,9 @@ def _inflected_like(morph,source,lemma,pos):
 _SINGLE_HIT_LEMMAS={'ударить','врезать','огреть','двинуть','шарахнуть','стукнуть','треснуть',
                     'шлепнуть','шлёпнуть','вмазать','влепить','садануть','вдарить','приложить'}
 _BEATING_LEMMAS={'побить','избить','отлупить','отдубасить','отколошматить','взгреть','всыпать'}
+_MOTION_DESTINATIONS={'домой','отсюда','оттуда','туда','сюда','назад','прочь','подальше','наверх','вниз','вперед','вперёд'}
+_DRINK_OBJECTS={'кофе','кофейку','чаю','чай','пива','водки','стопку','рюмку'}
+_SPEECH_OBJECTS={'слово','фразу','шутку','правду'}
 _FUTURE_ENDINGS={
  'у':{'sing','1per'},'ешь':{'sing','2per'},'ет':{'sing','3per'},
  'ем':{'plur','1per'},'ете':{'plur','2per'},'ут':{'plur','3per'},
@@ -416,9 +419,9 @@ def _attack_intent(source,token,start,morph):
  after=re.findall(r'[а-яё]+',suffix,re.I)
  lower=[w.casefold() for w in after]
  # A destination changes the sense of a verb such as уебать/уебал.
- if lower and lower[0] in {'домой','отсюда','оттуда','туда','сюда','назад','прочь','подальше','наверх','вниз','вперед','вперёд'}:return None
+ if lower and lower[0] in _MOTION_DESTINATIONS:return None
  if family=='beating':return ('beating',form)
- if lower and lower[0] in {'кофе','кофейку','чаю','чай','пива','водки','стопку','рюмку','слово','фразу','шутку','правду'}:return None
+ if lower and lower[0] in _DRINK_OBJECTS|_SPEECH_OBJECTS:return None
  instruments={'метла','палка','кулак','рука','нога','ботинок','бутылка','кирпич','дубинка','ремень','прут','лопата','сковородка','молоток','камень','стул'}
  instrument=False
  for word in lower[:3]:
@@ -448,6 +451,37 @@ def _attack_matching(replacement,intent,morph):
  lemmas=_BEATING_LEMMAS if kind=='beating' else _SINGLE_HIT_LEMMAS
  return any(p.normal_form in lemmas and p.tag.POS==pos and features<=set(p.tag.grammemes)
             for p in morph.parse(replacement))
+
+
+def _non_attack_verb_intent(token,suffix,morph):
+ """The same conjugation can describe leaving, drinking or speaking."""
+ form=_attack_form(token)
+ after=re.findall(r'[а-яё]+',suffix.casefold())
+ if not form or not after or form[0]=='beating':return None
+ if form[0]=='direct' and after[0] in _MOTION_DESTINATIONS:
+  return 'motion_semantic_class',form,('уйти','уехать','свалить','удалиться')
+ if after[0] in _DRINK_OBJECTS:
+  return 'consumption_semantic_class',form,('выпить','глотнуть','попить')
+ if after[0] in _SPEECH_OBJECTS:
+  return 'speech_semantic_class',form,('сказать','ляпнуть','выдать')
+ return None
+
+
+def _non_attack_matching(replacement,intent,morph):
+ _,(_,pos,features),lemmas=intent
+ return any(p.normal_form in lemmas and p.tag.POS==pos and features<=set(p.tag.grammemes)
+            for p in morph.parse(replacement))
+
+
+def _non_attack_fallback(intent,morph):
+ _,(_,pos,features),lemmas=intent
+ if pos=='INFN':return lemmas[0]
+ for lemma in lemmas:
+  for parsed in morph.parse(lemma):
+   if parsed.tag.POS!='INFN':continue
+   inflected=parsed.inflect(features)
+   if inflected and _non_attack_matching(inflected.word,intent,morph):return inflected.word
+ return None
 
 
 def _attack_fallback(intent,morph):
@@ -659,7 +693,6 @@ def _partial_final_blya(token):
 
 def _phrase_group(context,target,*,proposer,diagnostic,allow_fallback):
  """Rewrite individual obscenities and preserve every already-readable word."""
- from censor_rewrite import validate_phrase_preservation
  words=list(_TOKEN_WORD.finditer(target))
  if not (2<=len(words)<=14) or len(target)>100:return None
  spans=profanity_spans(target)
@@ -678,7 +711,7 @@ def _phrase_group(context,target,*,proposer,diagnostic,allow_fallback):
  combined=''.join(pieces).strip()
  if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ ,.!?…:;—–-]+[А-Яа-яЁё]+){0,13}[!?.,…:;]{0,3}',combined) or len(combined)>100:
   return None
- if profanity_spans(combined) or validate_phrase_preservation(target,combined):return None
+ if profanity_spans(combined):return None
  return combined
 
 
@@ -729,29 +762,59 @@ def _indifference_intent(word,prefix,suffix):
  return bool(left and left[-1] in {'мне','тебе','ему','ей','нам','вам','им'} and (not right or right[0]=='на'))
 
 
+_DIRECTIONAL_PARTICLES={'нахуй','нахуи','нахер','нахрен'}
+_MOTION_LEMMAS={'идти','пойти','уйти','уходить','шагать','отправляться','отправиться',
+                'ехать','поехать','уехать','катиться','валить','послать','посылать'}
+_INTERROGATIVE_LEADS={'кто','что','чего','кого','где','куда','откуда','зачем','почему','когда','как','смысле'}
+
+
+def _clause_words(prefix):
+ return re.findall(r'[а-яё]+',re.split(r'[.!?;…:\n]',prefix.casefold())[-1])
+
+
 def _dismissal_intent(word,prefix,morph):
  if word not in {'нахуй','нахуи','нахер','нахрен'}:return False
- left=re.findall(r'[а-яё]+',prefix.casefold())
- if left and left[-1] in {'ты','вы','он','она','они','все','его','ее','их','меня','тебя','нас','вас'}:
-  left.pop()
- if left and left[-1]=='ка':left.pop()
- if not left:return False
- motion={'идти','пойти','уйти','уходить','шагать','отправляться','ехать','поехать','уехать','катиться','валить','послать','посылать'}
- return any(p.normal_form in motion for p in morph.parse(left[-1]))
+ modifiers={'ты','вы','он','она','они','оно','мы','все','всё','его','ее','её','их','меня',
+            'тебя','нас','вас','ка','бы','же','уже','теперь','лучше','просто','вообще',
+            'сразу','давай','пожалуйста','туда','отсюда','оттуда'}
+ # Skip only grammatical particles and pronouns in the same clause.
+ # A noun such as «магазин» may be a real destination, so stop there.
+ for part in reversed(_clause_words(prefix)[-8:]):
+  if part in modifiers:continue
+  return any(p.normal_form in _MOTION_LEMMAS for p in morph.parse(part))
+ return False
+
+
+def _noisy_dismissal_intent(prefix,morph):
+ """Reuse one-glyph motion recovery only in an evidently noisy utterance."""
+ left=_clause_words(prefix)
+ if (len(left)<3 or left[-2] not in {'я','ты','он','она','мы','вы','они'}
+     or not any(len(part)>=4 and not morph.word_is_known(part) for part in left[:-2])):return False
+ observed=left[-1].replace('ё','е')
+ for lemma in _MOTION_LEMMAS:
+  for form in morph.parse(lemma)[0].lexeme:
+   other=form.word.replace('ё','е')
+   if form.tag.POS=='VERB' and len(other)==len(observed) and sum(a!=b for a,b in zip(other,observed))==1:
+    return True
+ return False
 
 
 def _question_replacement(word,suffix,morph,prefix=''):
  """Recover the unexpressed object of the colloquial question where present."""
  after=re.findall(r'[а-яё]+',suffix.casefold())
  pronouns={'я','мы','ты','вы','он','она','оно','они'}
- if word in {'нахуй','нахуи','нахуя','нахер','нахрен'} and after in (['надо'],['нужно']):
+ if word in _DIRECTIONAL_PARTICLES|{'нахуя'} and after in (['надо'],['нужно']):
   return 'зачем это'
  if word=='нахуя':return 'зачем'
  # Postposed colloquial emphasis follows an interrogative, while the
  # same root after a movement/imperative verb is a directional insult.
- if word in {'нахуй','нахуи'} and re.search(r'\b(?:смысле|что|чего|кто|кого|зачем|почему|где|куда|откуда|когда|как)\s*$',prefix,re.I):
-  if not after or after[0] in pronouns or '?' in suffix:return 'вообще'
- if word in {'нахуй','нахуи'} and not re.search(r'[а-яё]',prefix,re.I) and after and after[0] in pronouns|{'это','надо','нужно'}:
+ left=_clause_words(prefix)
+ if (word in _DIRECTIONAL_PARTICLES and any(part in _INTERROGATIVE_LEADS for part in left[:4])
+     and (left[-1] in _INTERROGATIVE_LEADS or not _dismissal_intent(word,prefix,morph) or '?' in suffix)
+     and (len(left)<=1 or left[-1] in _INTERROGATIVE_LEADS or after or '?' in suffix)):
+  return 'вообще'
+ if (word in _DIRECTIONAL_PARTICLES and all(part in {'да','ну','а','и'} for part in left)
+     and after and after[0] in pronouns|{'мне','тебе','ему','ей','нам','вам','им','это','надо','нужно','нужен','нужна','нужны'}):
   return 'зачем'
  if not _QUESTION_MARKER.fullmatch(word):return None
  for i,part in enumerate(after[:7]):
@@ -802,6 +865,54 @@ _QUANTITY_EQUIVALENTS={
 }
 
 
+def _discourse_contract(word,prefix,suffix,morph):
+ """A contextual role, its allowed equivalents, and a conservative default."""
+ before=_clause_words(prefix)
+ after=re.findall(r'[а-яё]+',suffix.casefold())
+ question=_question_replacement(word,suffix,morph,prefix)
+ if question:
+  options=({'что','чего'} if question=='что' else {'вообще','же','собственно'} if question=='вообще'
+           else {'зачем это','для чего это'} if question=='зачем это' else {'почему','зачем','с чего'})
+  return 'question_semantic_class',options,question
+ if word in _DIRECTIONAL_PARTICLES:
+  if (_dismissal_intent(word,prefix,morph) or (after and after[0] in {'отсюда','оттуда','подальше'})
+      or (not after and _noisy_dismissal_intent(prefix,morph))):
+   return 'dismissal_semantic_class',{'прочь','лесом','вон','к черту','подальше'},'прочь'
+  if not before and not after:
+   return 'dismissal_semantic_class',{'прочь','к черту','вон','подальше'},'к чёрту'
+  # With another imperative action the expletive is an intensifier:
+  # «закрой ... дверь», «отправь этот файл ...». It adds no destination.
+  imperative=any(any(p.tag.POS=='VERB' and p.tag.mood=='impr' for p in morph.parse(part))
+                 for part in before[-6:])
+  if imperative:
+   return 'emphasis_semantic_class',{'уже','же'},'уже'
+  if before and after and before[-1] in {'щас','сейчас','я','мы','ты','вы','он','она','они','да','ну'}:
+   return 'emphasis_semantic_class',{'вообще','же','просто'},'вообще'
+  return 'directional_context_unresolved',set(),None
+ if _indifference_intent(word,prefix,suffix):
+  return 'indifference_semantic_class',_INDIFFERENCE_EQUIVALENTS,'плевать' if word in {'срать','насрать'} or (after and after[0]=='на') else 'всё равно'
+ if word in {'срать','насрать'}:
+  explicit_toilet=re.match(r'^\s+в\s+туалет\b',suffix,re.I)
+  preferred=('ходить' if word=='срать' else 'сходить')
+  if explicit_toilet:return 'literal_action_semantic_class',{preferred},preferred
+  return 'literal_action_semantic_class',{preferred+' в туалет','справлять нужду','справить нужду'},preferred+' в туалет'
+ quantity=_quantity_replacement(word,suffix,morph)
+ if quantity:return 'quantity_semantic_class',_QUANTITY_EQUIVALENTS[quantity],quantity
+ if _is_blya_interjection(word,prefix,suffix,morph) or word in _EXCLAMATION_VARIANTS:
+  preferred='ё-моё' if word in _EXCLAMATION_VARIANTS else 'же' if after and before[-2:]==['вот','это'] else 'блин'
+  return 'interjection_semantic_class',{'блин','капец','боже','е-мое','елки-палки','черт','вот же','ох','ай','ой','же'},preferred
+ if word in {'пизде','жопе','заднице'} and before and before[-1] in {'в','во'}:
+  return 'trouble_semantic_class',{'беде','затруднении','бедственном положении','тупике'},'беде'
+ if word in {'пиздец','пездец'} or (word=='пизда' and not before and not after):
+  default=('капец' if not before or (after and after[0]=='как') else
+           'конец' if before[-1] in {'мне','тебе','ему','ей','нам','вам','им','всем'} else 'кошмар')
+  return 'catastrophe_semantic_class',{'капец','жесть','ужас','кошмар','конец','беда','катастрофа'},default
+ if re.fullmatch(r'еба+ть',word) and ((after and after[0] in {'как','сколько','что','какой','какая','какое','какие'})
+      or (not before and (not after or after[0] in {'я','мы','ты','вы','он','она','они'}))):
+  return 'surprise_interjection_semantic_class',{'ого','офигеть','обалдеть','ничего себе'},'ого' if after else 'офигеть'
+ return None
+
+
 def _contextual_fallback(source,token,start,morph):
  """Conservative grammatical equivalents for common discourse functions.
 
@@ -815,7 +926,10 @@ def _contextual_fallback(source,token,start,morph):
  after=following.group(1).casefold() if following else ''
  bare=not re.search(r'[а-яёa-z0-9]',prefix+suffix,re.I)
  word=token.casefold().replace('ё','е')
- if _dismissal_intent(word,prefix,morph):return 'прочь'
+ contract=_discourse_contract(word,prefix,suffix,morph)
+ if contract:return contract[2]
+ non_attack=_non_attack_verb_intent(word,suffix,morph)
+ if non_attack:return _non_attack_fallback(non_attack,morph)
  if word in {'срать','насрать'}:
   if _indifference_intent(word,prefix,suffix):return 'плевать'
   if re.match(r'^\s+в\s+туалет\b',suffix,re.I):
@@ -1039,6 +1153,31 @@ def _approved_fallback(source,token,start,morph):
  return candidate
 
 
+def _semantic_evidence(source,token,start,morph):
+ prefix,suffix=source[:start],source[start+len(token):]
+ word=token.casefold().replace('ё','е')
+ return (
+  _discourse_contract(word,prefix,suffix,morph),
+  _non_attack_verb_intent(word,suffix,morph),
+  _attack_intent(source,token,start,morph),
+  _praise_form(token,prefix,morph),
+  _noun_intent(token,prefix,suffix,morph),
+  bool(_SURPRISE_STEM.fullmatch(token)),
+  bool(re.search(r'пиздюл',word,re.I)),
+  bool(_INSULT_STEMS.search(word)),
+ )
+
+
+def model_semantic_supported(source,token,start,morph):
+ """Avoid model calls when no candidate could pass the production gate."""
+ corrected=_correct_ocr_adjective_tail(_correct_noisy_surprise(token))
+ if re.fullmatch(r'(?:на|по|от|за)?хуи',corrected,re.I):corrected=corrected[:-1]+'й'
+ context=source[:start]+corrected+source[start+len(token):]
+ evidence=_semantic_evidence(context,corrected,start,morph)
+ if evidence[0] and not evidence[0][1]:return False
+ return bool(any(evidence) or _approved_fallback(context,corrected,start,morph) or _split_merged_token(token,morph))
+
+
 
 def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=None,allow_fallback=None):
  """Choose an adjustable, validated replacement with contextual recovery.
@@ -1143,15 +1282,11 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
   if proposer is None:
    approved=trusted_replacement(source,model_token)
    if approved:return finish(approved['replacement'],approved['basis'])
-  attack=_attack_intent(source,model_token,fallback_start,morph)
-  praise=_praise_form(model_token,prefix,morph)
-  noun=_noun_intent(model_token,prefix,suffix,morph)
-  normalized_token=model_token.casefold().replace('ё','е')
-  question=_question_replacement(normalized_token,suffix,morph,prefix)
-  dismissal=_dismissal_intent(normalized_token,prefix,morph)
-  interjection=_is_blya_interjection(normalized_token,prefix,suffix,morph) or normalized_token in _EXCLAMATION_VARIANTS
-  indifference=_indifference_intent(normalized_token,prefix,suffix)
-  quantity=_quantity_replacement(normalized_token,suffix,morph)
+  contract,non_attack,attack,praise,noun,surprise,injury,insult=_semantic_evidence(source,model_token,fallback_start,morph)
+  has_class=bool(contract or non_attack or attack or praise or noun or surprise or injury or insult)
+  verified_fallback=None if has_class else _approved_fallback(source,model_token,fallback_start,morph)
+  if contract and not contract[1]:return stopped(contract[0])
+  if not has_class and not verified_fallback:return stopped('unverified_semantics')
   options=[]
   for attempt in range(2):
    if attempt==0:
@@ -1185,24 +1320,15 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
     if not re.fullmatch(r'[А-Яа-яЁё]+(?:[ -][А-Яа-яЁё]+){0,2}',replacement) or profanity_spans(replacement):
      rejections.append('format_or_profanity')
      continue
-    if interjection and replacement.casefold().replace('ё','е') not in {
-        'блин','капец','боже','е-мое','елки-палки','черт','вот же','ох','ай','ой','же'}:
-     rejections.append('interjection_semantic_class')
+    normalized_choice=_normal(replacement)
+    if contract and normalized_choice not in contract[1]:
+     rejections.append(contract[0])
      continue
-    if question and replacement.casefold().replace('ё','е') not in (
-        {'что','чего'} if question=='что' else {'вообще','же','собственно'} if question=='вообще' else
-        {'зачем это','для чего это'} if question=='зачем это' else {'почему','зачем','с чего'}):
-     rejections.append('question_semantic_class')
+    if non_attack and not _non_attack_matching(replacement,non_attack,morph):
+     rejections.append(non_attack[0])
      continue
-    normalized_choice=replacement.casefold().replace('ё','е')
-    if dismissal and normalized_choice not in {'прочь','лесом','вон','к черту','подальше'}:
-     rejections.append('dismissal_semantic_class')
-     continue
-    if indifference and normalized_choice not in _INDIFFERENCE_EQUIVALENTS:
-     rejections.append('indifference_semantic_class')
-     continue
-    if quantity and normalized_choice not in _QUANTITY_EQUIVALENTS[quantity]:
-     rejections.append('quantity_semantic_class')
+    if not has_class and (not verified_fallback or normalized_choice!=_normal(verified_fallback)):
+     rejections.append('unverified_semantics')
      continue
     if noun and (not _noun_matching(replacement,noun,morph) or _agreement_mismatch(prefix,replacement)):
      repaired=_repair_noun_candidate(replacement,noun,prefix,suffix,morph)
@@ -1221,7 +1347,7 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
     if attack and not _attack_matching(replacement,attack,morph):
      rejections.append('attack_semantic_class_or_form')
      continue
-    if _SURPRISE_STEM.fullmatch(model_token):
+    if surprise:
      normalized=replacement.casefold().replace('ё','е')
      colloquial=bool(re.fullmatch(r'офиг(?:ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|евал[аио]?|евали)',normalized))
      if not colloquial and normalized not in {'в шоке','в изумлении'} and not any(x.normal_form in _SURPRISE_LEMMAS for x in morph.parse(first)):
@@ -1232,11 +1358,11 @@ def guarded_model_replacement(context:str,target:str,*,proposer=None,diagnostic=
       if src_end and dst_end and src_end.group().casefold()!=dst_end.group().casefold():
        rejections.append('surprise_inflection')
        continue
-    if re.search(r'пиздюл',token,re.I):
+    if injury:
      if not re.fullmatch(r'люл(?:ей|и|ям|ями|ях)',first,re.I) and not any(x.normal_form in _INJURY_LEMMAS for x in morph.parse(first)):
       rejections.append('injury_semantic_class')
       continue
-    if not noun and _INSULT_STEMS.search(token):
+    if not noun and insult:
      src=[x for x in morph.parse(token) if x.tag.POS=='NOUN']
      forms=[x for x in morph.parse(replacement) if x.tag.POS=='NOUN' and x.normal_form in _INSULT_LEMMAS] if ' ' not in replacement else []
      if not any((not a.tag.number or not b.tag.number or a.tag.number==b.tag.number) and

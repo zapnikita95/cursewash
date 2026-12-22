@@ -5,6 +5,59 @@ def sample(*items):
  return lambda source,target:{'candidates':[{'replacement':text,'reasons':reasons} for text,reasons in items]}
 
 class GuardedModelTests(unittest.TestCase):
+ def test_different_syntax_preserves_the_discourse_role(self):
+  from russian_profanity import use_profanity_level
+  cases=(
+   ('иди ты уже нахуй','нахуй','в траву','прочь'),
+   ('пошёл бы ты нахуй','нахуй','в поле','прочь'),
+   ('да пошлите его уже нахуй','нахуй','в аптеку','прочь'),
+   ('как я послал тебя нахуй вчера','нахуй','в траву','прочь'),
+   ('куда ты пошел нахуй?','нахуй','в траву','вообще'),
+   ('идите вы все нахер','нахер','в огород','прочь'),
+   ('что ты нахуй делаешь','нахуй','прочь','вообще'),
+   ('куда ты нахуй едешь','нахуй','в сад','вообще'),
+   ('нахер мне эта штука нужна','нахер','прочь','зачем'),
+   ('закрой нахуй дверь','нахуй','в огород','уже'),
+   ('мы в пизде','пизде','шкафу','беде'),
+   ('он оказался в жопе','жопе','шкафу','беде'),
+   ('мне надо срать в туалет','срать','танцевать','ходить'),
+   ('пиздец как холодно','пиздец','банан','капец'),
+   ('это просто пиздец','пиздец','праздник','кошмар'),
+   ('ебать как красиво','ебать','побежать','ого'),
+   ('он уебал домой','уебал','ударил','ушел'),
+   ('я ебану кофе','ебану','ударю','выпью'))
+  with use_profanity_level('extended'):
+   for context,target,bad,good in cases:
+    with self.subTest(context=context):
+     self.assertIsNone(guarded_model_replacement(context,target,proposer=sample((bad,[]))))
+     selected=guarded_model_replacement(context,target,proposer=sample((bad,[]),(good,[])))
+     self.assertIsNotNone(selected)
+     self.assertEqual(selected['replacement'].replace('ё','е'),good.replace('ё','е'))
+
+ def test_unclassified_model_only_words_are_held_without_calling_model(self):
+  from unittest.mock import Mock
+  proposer=Mock(return_value={'candidates':[{'replacement':'обнять','reasons':[]}]})
+  result=guarded_model_replacement('тебя ебать','ебать',proposer=proposer,allow_fallback=True)
+  self.assertIsNone(result)
+  proposer.assert_not_called()
+
+ def test_full_line_cannot_bypass_word_semantics(self):
+  from censor_rewrite import validate_phrase_preservation
+  from russian_profanity import use_profanity_level
+  cases=(
+   ('иди ты нахуй и не пизди','иди ты в траву и не ври'),
+   ('мы в пизде, блядь','мы в шкафу, блин'),
+   ('нахуй ты пришёл, блядь','в траву ты пришёл, блин'),
+   ('мне срать, блядь','мне плясать, блин'),
+   ('ебать блядь','погода прекрасная'),
+   ('иди нахуй и вернись','иди прочь и вернись завтра'))
+  with use_profanity_level('extended'):
+   for source,candidate in cases:
+    with self.subTest(source=source):
+     self.assertTrue(validate_phrase_preservation(source,candidate))
+   self.assertEqual(validate_phrase_preservation('иди нахуй, блядь','иди прочь, блин'),[])
+   self.assertEqual(validate_phrase_preservation('мне похуй, блядь','мне всё равно, блин'),[])
+
  def test_dismissal_rejects_unrelated_destinations_even_after_pronoun(self):
   for context in ('иди ты нахуй','пошёл он нахуй','пошлите его нахуй','уходи-ка ты нахуй'):
    with self.subTest(context=context):
