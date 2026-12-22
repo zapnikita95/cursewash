@@ -82,6 +82,9 @@ _SHORT_FUSED_TARGETS = {'бля','епт','епта','хер','хрен','лят
 _SLANG_NOUN = re.compile(r'флексер(?:а|у|ом|е|ы|ов|ам|ами|ах)?$',re.I)
 _FUSED_QUESTION_PRONOUN = re.compile(r'(ху(?:л{1,2}[ие]|ль))(я|ты|он|она|оно|мы|вы|они|мне|тебе|нам|вам)$',re.I)
 _TRAILING_INTERJECTION = re.compile(r'([бд]ля(?:ть|дь)|бля)$',re.I)
+_FUSED_SURPRISE_SUBJECT = re.compile(r'^(они|она|оно|мы|вы|ты|он|я)([ао]хуе)(ю|ешь|ет|ем|ете|ют)$', re.I)
+_SURPRISE_AGREEMENT = {'я':'ю','ты':'ешь','он':'ет','она':'ет','оно':'ет','мы':'ем','вы':'ете','они':'ют'}
+_FUSED_IMPERATIVE_OBJECT = re.compile(r'^((?:вы|от)еби)(меня|нас|его|ее|их)(?:(в)(жопу|попку|попу|задницу))?$', re.I)
 _GEOGRAPHIC_NOUNS = {'заповедник','район','область','округ','край','город','парк','село',
                      'поселок','волость','уезд','залив','остров','архипелаг','полуостров',
                      'водохранилище','заказник','регион','кантон','провинция','губерния',
@@ -459,6 +462,16 @@ def _split_fused(text, start, end, chars):
     # CTC omitted the space. Do not separate genuinely attached adjective
     # prefixes (for example неебаный). Every original character is retained.
     complete = sum(c['end']-c['start'] for c in chars if c['box'] and start <= c['start'] < end) == n
+    # Pronouns and agreeing finite verbs, or a full imperative plus its
+    # object, remain distinct words even when the OCR loses the space.
+    surprise = _FUSED_SURPRISE_SUBJECT.fullmatch(normalize_token(source))
+    if complete and surprise and _SURPRISE_AGREEMENT[surprise.group(1)] == surprise.group(3):
+        seam = start + surprise.end(1)
+        return [(start,seam),(seam,end)]
+    imperative = _FUSED_IMPERATIVE_OBJECT.fullmatch(normalize_token(source))
+    if complete and imperative:
+        return [(start+imperative.start(i),start+imperative.end(i))
+                for i in range(1,5) if imperative.group(i)]
     if complete and _NEGATED_IMPERATIVE.fullmatch(source):
         return [(start,start+2),(start+2,end)]
     neutral_pair = _NEUTRAL_PARTICLE_PRONOUN.fullmatch(source)

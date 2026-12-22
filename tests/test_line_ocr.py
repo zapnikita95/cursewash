@@ -33,6 +33,22 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_stretched_interjection_and_fused_pronouns_keep_all_source_offsets(self):
+        from line_semantic import plan_edits
+        for original,expected in (('БЛЯЯЯ БРАТАН','БЛИН БРАТАН'),
+                                  ('ВЫАХУЕЕТЕ','ВЫ ОФИГЕЕТЕ'),
+                                  ('ТЫОХУЕЕШЬ','ТЫ ОФИГЕЕШЬ')):
+            with self.subTest(original=original):
+                line=sample(original)
+                plan=plan_edits([line],allow_model=False)[0]
+                self.assertEqual(plan['expected'],expected)
+                self.assertFalse(plan['unresolved'])
+                self.assertTrue(all(original[w['start']:w['end']]==w['text'] for w in line['words']))
+        line=sample('ВЫЕБИМЕНЯ')
+        self.assertEqual([w['text'] for w in line['words']],['ВЫЕБИ','МЕНЯ'])
+        for original in ('БЛЯХА','ВЫЕЗЖАЕТЕ','ВЫБИРАЕТЕ'):
+            self.assertFalse(any(w['profane'] for w in sample(original)['words']))
+
     def test_pronoun_visual_recheck_requires_two_independent_crop_reads(self):
         from line_semantic import plan_edits
         source=Image.new('RGB',(500,300),'white')

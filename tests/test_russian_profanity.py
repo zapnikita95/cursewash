@@ -3,6 +3,17 @@ from russian_profanity import find_profanity, is_profanity, profanity_spans, use
 
 
 class RussianProfanityTests(unittest.TestCase):
+    def test_stretched_forms_and_prefixed_words_have_complete_spans(self):
+        for word in ('БЛЯЯЯ','бляяяя','бллляяя','бляядь','выеби','выебу','ахуеете'):
+            with self.subTest(word=word):
+                self.assertTrue(is_profanity(word))
+                self.assertEqual(profanity_spans(word),[(0,len(word))])
+        self.assertEqual(profanity_spans('ВЫАХУЕЕТЕ'),[(2,9)])
+        self.assertEqual(find_profanity('БЛЯЯЯ БРАТАН\nВЫЕБИ МЕНЯ\nВЫЕБИ МЕНЯ'),
+                         ['БЛЯЯЯ','ВЫЕБИ','ВЫЕБИ'])
+        for clean in ('бляха','бляшка','выезжаете','выбираете'):
+            self.assertFalse(is_profanity(clean))
+
     def test_elongated_vulgar_root(self):
         for word in ('ЕБААААААТЬ','ебааать','ЕБАТЬ'):
             self.assertEqual(profanity_spans(word),[(0,len(word))])

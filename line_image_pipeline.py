@@ -608,6 +608,13 @@ def _preserve_uncertain_words(line, plan, *, plane=None, style=None):
                  and (not _known_word(str(word['text']))
                       or (line.get('uncertain') and word.get('confidence',1)<.90
                           and _only_proper_name(str(word['text']))))]
+    # A trailing preposition is often a truncated read (e.g. a timestamp
+    # overlays the following object). Do not erase unrecognized terminal ink
+    # by reflowing the entire row when the confirmed edit is earlier.
+    if neutral and line['words'][-1] in neutral:
+        last = line['words'][-1]
+        if last.get('normalized') in {'в','во','на','к','ко','с','со','по','за','из','под'}:
+            return [*preserved,last] if last not in preserved else preserved
     if not neutral or not line.get('uncertain') or plane is None:
         return preserved
     last = line['words'][-1]
@@ -792,20 +799,22 @@ def _blur(current,line,word,neighbours=()):
     if line.get('occluded_fragment'):
         return _occluded_blur(current,word)
     try:
-        plane=LinePlane(current,line,neighbours)
+        plane=LinePlane(current,line,neighbours,clip_adjacent_rows=False)
         region=plane.span(word['start'],word['end'])
         if region is not None:
             l,t,r,b=region
             glyphs=[{'left':x1,'top':y1,'right':x2,'bottom':y2}
                     for char,(x1,y1,x2,y2) in plane.char_boxes
                     if word['start']<=char['start'] and char['end']<=word['end']]
-            if glyphs:
+            # A sole word has the complete detector polygon as evidence.
+            # Its OCR glyph group can omit the lower stroke or last letter.
+            if glyphs and len(line['words'])>1:
                 t=max(0,min(g['top'] for g in glyphs))
                 b=min(plane.height,max(g['bottom'] for g in glyphs))
             local={'text':word.get('normalized') or word['text'],'x':l,'y':t,
                    'width':r-l,'height':b-t,'glyphs':glyphs}
             patch=Image.fromarray(plane.original.copy())
-            match=blur_detected(patch,local,force_full=True) if word.get('obscene_phrase') else blur_detected(patch,local)
+            match=blur_detected(patch,local,force_full=bool(word.get('obscene_phrase')),horizontal_margin=False)
             if match:
                 mask=np.zeros((plane.height,plane.width),np.uint8)
                 for x1,y1,x2,y2 in match['boxes']:mask[y1:y2,x1:x2]=255

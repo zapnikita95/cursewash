@@ -147,7 +147,7 @@ def _warp_rgba(array,matrix,size,border_mode):
 
 class LinePlane:
     """Rectify the entire detector polygon, preserving the original coordinates."""
-    def __init__(self, source, line, neighbours=(), horizontal_padding=(0, 0)):
+    def __init__(self, source, line, neighbours=(), horizontal_padding=(0, 0), *, clip_adjacent_rows=True):
         self.source = np.asarray(source.convert('RGBA'))
         self.line = line
         self.neighbours = tuple(neighbours)
@@ -183,6 +183,16 @@ class LinePlane:
             if other_polygon is None or len(other_polygon)!=4:
                 other_polygon=[[x1,y1],[x2,y1],[x2,y2],[x1,y2]]
             converted=cv2.perspectiveTransform(np.float32([other_polygon]),self.matrix)[0]
+            if not clip_adjacent_rows:
+                # Censorship must cover the detected line, even when a
+                # neighbouring timestamp or caption crosses its lower edge.
+                # Reserve the neighbour only in the added padding, where
+                # there is no evidence for the original target glyphs.
+                protected=np.zeros_like(lane)
+                cv2.fillPoly(protected,[np.round(converted).astype(np.int32)],255)
+                protected[p:p+height,origin:origin+width]=0
+                lane[protected>0]=0
+                continue
             if extra_left or extra_right:
                 # Reserve other recognized text even when the new horizontal
                 # strip reaches a separate caption at the same height.

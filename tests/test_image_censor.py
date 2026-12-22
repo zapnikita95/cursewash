@@ -21,8 +21,8 @@ class ImageCensorTests(unittest.TestCase):
                 {'text': 'привет', 'x': 200, 'y': 102, 'width': 30, 'height': 30},
             ])
             with Image.open(out) as image:
-                self.assertEqual(image.getpixel((11, 15)), sample.getpixel((11, 15)))
-                self.assertEqual(image.getpixel((28, 15)), sample.getpixel((28, 15)))
+                self.assertNotEqual(image.getpixel((11, 15)), sample.getpixel((11, 15)))
+                self.assertNotEqual(image.getpixel((28, 15)), sample.getpixel((28, 15)))
                 self.assertNotEqual(image.getpixel((18, 15)), sample.getpixel((18, 15)))
                 self.assertEqual(image.getpixel((0, 0)), (255, 0, 0, 0))
             self.assertEqual([x['text'] for x in result['censored']], ['блять'])
@@ -68,7 +68,7 @@ class ImageCensorTests(unittest.TestCase):
         self.assertEqual(_correct_tesseract_word({'text':'едбанка'})['text'],'едбанка')
         self.assertEqual(_correct_tesseract_word({'text':'еду'})['text'],'еду')
 
-    def test_short_word_masks_entire_middle_glyph_and_leaves_other_text(self):
+    def test_short_word_masks_all_glyphs_and_leaves_other_text(self):
         image=Image.new('RGBA',(100,40),'white');draw=ImageDraw.Draw(image)
         draw.rectangle((30,10,39,29),fill='black')
         for y in range(10,30,2):draw.line((30,y,39,y),fill='white')
@@ -77,17 +77,17 @@ class ImageCensorTests(unittest.TestCase):
               'glyphs':[{'left':20,'right':30},{'left':30,'right':40},{'left':40,'right':50}]}
         result=blur_detected(image,word)
         left,top,right,bottom=result['box']
-        self.assertLessEqual(left,30);self.assertGreaterEqual(right,40)
+        self.assertLessEqual(left,20);self.assertGreaterEqual(right,50)
         self.assertEqual(image.getpixel((15,15)),before.getpixel((15,15)))
         # A two-cell pixelation removes the alternating glyph strokes.
         self.assertLess(len({image.getpixel((x,y)) for x in range(30,40) for y in range(10,30)}), 8)
 
-    def test_two_letter_word_hides_a_complete_character(self):
+    def test_two_letter_word_hides_both_characters(self):
         image=Image.new('RGBA',(100,40),'white')
         word={'text':'еб','x':20,'y':10,'width':20,'height':20,
               'glyphs':[{'left':20,'right':30},{'left':30,'right':40}]}
         left,_,right,_=blur_detected(image,word)['box']
-        self.assertLessEqual(left,30);self.assertGreaterEqual(right,40)
+        self.assertLessEqual(left,20);self.assertGreaterEqual(right,40)
 
     def test_requested_vulgar_compound_keeps_suffix_intact(self):
         image=Image.new('RGBA',(140,40),'white');draw=ImageDraw.Draw(image)
@@ -98,14 +98,14 @@ class ImageCensorTests(unittest.TestCase):
         self.assertEqual(image.crop((70,8,105,32)).tobytes(),before.crop((70,8,105,32)).tobytes())
         self.assertNotEqual(image.crop((22,10,57,30)).tobytes(),before.crop((22,10,57,30)).tobytes())
 
-    def test_implausibly_wide_glyph_uses_word_proportions(self):
+    def test_implausibly_wide_glyph_does_not_leave_outer_letters(self):
         image=Image.new('RGBA',(120,40),'white')
         word={'text':'пиздец','x':10,'y':5,'width':96,'height':20,
               'glyphs':[{'left':10,'right':50}]+[{'left':26+i*16,'right':42+i*16} for i in range(5)]}
         match=blur_detected(image,word)
-        self.assertEqual(match['box'],[26,3,90,27])
+        self.assertEqual(match['box'],[8,3,108,27])
 
-    def test_merged_middle_glyph_extends_blur_into_unreliable_last_box(self):
+    def test_merged_middle_glyph_still_masks_whole_word(self):
         image=Image.new('RGBA',(140,40),'white')
         original=image.copy()
         word={'text':'блять','x':10,'y':5,'width':100,'height':20,
@@ -113,18 +113,85 @@ class ImageCensorTests(unittest.TestCase):
                         {'left':20,'right':90},{'left':70,'right':90},
                         {'left':90,'right':110}]}
         match=blur_detected(image,word)
-        self.assertEqual(match['box'],[30,3,97,27])
+        self.assertEqual(match['box'],[8,3,112,27])
         self.assertEqual(image.getpixel((105,15)),original.getpixel((105,15)))
         self.assertEqual(image.getpixel((120,15)),original.getpixel((120,15)))
 
-    def test_edge_clipped_wide_last_glyph_is_partially_retained(self):
+    def test_edge_clipped_wide_last_glyph_is_fully_covered(self):
         image=Image.new('RGBA',(100,40),'white')
         word={'text':'блять','x':0,'y':5,'width':100,'height':20,
               'glyphs':[{'left':0,'right':10},{'left':10,'right':30},
                         {'left':30,'right':55},{'left':55,'right':85},
                         {'left':85,'right':100}]}
         match=blur_detected(image,word)
-        self.assertEqual(match['box'],[10,3,90,27])
+        self.assertEqual(match['box'],[0,3,100,27])
+
+    def test_large_repeated_caption_blurs_each_entire_word_and_preserves_surroundings(self):
+        import numpy as np
+        image=Image.new('RGBA',(320,250),'#123456')
+        draw=ImageDraw.Draw(image)
+        for top in (10,190):
+            for x in range(25,175,10):
+                draw.rectangle((x,top,x+4,top+40),fill='white')
+            draw.rectangle((200,top,280,top+40),fill='red')
+        before=np.array(image)
+        mask=np.zeros(before.shape[:2],dtype=bool)
+        for top in (10,190):
+            result=blur_detected(image,{'text':'ВЫЕБИ','x':25,'y':top,'width':150,'height':41})
+            l,t,r,b=result['box']
+            self.assertLess(l,25);self.assertGreater(r,175)
+            self.assertLess(t,top);self.assertGreater(b,top+41)
+            mask[t:b,l:r]=True
+        after=np.asarray(image)
+        self.assertTrue(np.array_equal(before[~mask],after[~mask]))
+        for top in (10,190):
+            self.assertFalse(np.array_equal(before[top:top+41,25:30],after[top:top+41,25:30]))
+            self.assertFalse(np.array_equal(before[top:top+41,165:175],after[top:top+41,165:175]))
+
+    def test_line_fallback_keeps_bottom_strokes_inside_overlapping_detector_lane(self):
+        import numpy as np
+        from line_image_pipeline import _blur
+        from line_ocr import _make_line
+        from test_line_ocr import polygon, units
+        image=Image.new('RGBA',(283,283),'#423356')
+        draw=ImageDraw.Draw(image)
+        for x in range(50,230,30):
+            draw.rectangle((x,202,x+10,257),fill='white')
+        draw.rectangle((245,250,265,272),fill='red')
+        before=np.array(image)
+        target=_make_line('выебу',polygon(45,200,190,65),.98,units('выебу',50,202,36),283,283,1,1,'test')
+        stamp=_make_line('13:30',polygon(188,250,81,22),.99,[],283,283,1,1,'test')
+        result=_blur(image,target,target['words'][0],[target,stamp])
+        self.assertIsNotNone(result)
+        self.assertGreaterEqual(result['box'][3],265)
+        self.assertFalse(np.array_equal(before[250:258,50:60],np.asarray(image)[250:258,50:60]))
+        self.assertTrue(np.array_equal(before[250:273,245:266],np.asarray(image)[250:273,245:266]))
+
+    def test_line_route_blurs_both_occurrences_at_distinct_positions(self):
+        import numpy as np
+        from line_image_pipeline import process_line_image
+        from line_ocr import _make_line
+        from test_line_ocr import polygon, units
+        with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as tmp:
+            source,out=Path(tmp)/'source.png',Path(tmp)/'output.png'
+            image=Image.new('RGBA',(310,250),'#123456')
+            draw=ImageDraw.Draw(image)
+            rows=[]
+            for top in (10,190):
+                for x in range(25,175,10):
+                    draw.rectangle((x,top,x+4,top+40),fill='white')
+                rows.append(_make_line('БЛЯЯЯ',polygon(24,top,152,42),.98,
+                            units('БЛЯЯЯ',25,top,30),310,250,1,1,'test'))
+            image.save(source)
+            with patch('line_image_pipeline.recognize_lines',return_value=rows), \
+                 patch('line_image_pipeline.tesseract_ocr',return_value=[]):
+                result=process_line_image(source,out,replace_words=False)
+            self.assertEqual([r['text'] for r in result['censored']],['БЛЯЯЯ','БЛЯЯЯ'])
+            before=np.asarray(image)
+            after=np.asarray(Image.open(out))
+            self.assertFalse(np.array_equal(before[10:51,25:175],after[10:51,25:175]))
+            self.assertFalse(np.array_equal(before[190:231,25:175],after[190:231,25:175]))
+            self.assertTrue(np.array_equal(before[80:160],after[80:160]))
 
     def test_short_unrecognized_region_is_reread(self):
         with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as tmp:

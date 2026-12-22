@@ -106,7 +106,7 @@ class VideoStickerTest(unittest.TestCase):
                 censor_video_sticker(source,dest,frame_censor=copy_frame,max_output_bytes=1)
             self.assertFalse(dest.exists())
 
-    def test_transparent_crop_blurs_only_inner_glyphs(self):
+    def test_transparent_crop_blurs_all_glyphs(self):
         from image_censor import blur_detected
         with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as d:
             src,dst=Path(d)/'in.png',Path(d)/'out.png'
@@ -138,9 +138,10 @@ class VideoStickerTest(unittest.TestCase):
             self.assertEqual(calls[0]['glyphs'][-1]['right'],275)
             with Image.open(dst) as result:
                 before=image.convert('RGBA'); after=result.convert('RGBA')
-                self.assertEqual(before.crop((176,149,187,175)).tobytes(),after.crop((176,149,187,175)).tobytes())
-                self.assertEqual(before.crop((264,149,275,175)).tobytes(),after.crop((264,149,275,175)).tobytes())
+                self.assertNotEqual(before.crop((176,149,187,175)).tobytes(),after.crop((176,149,187,175)).tobytes())
+                self.assertNotEqual(before.crop((264,149,275,175)).tobytes(),after.crop((264,149,275,175)).tobytes())
                 self.assertNotEqual(before.crop((187,149,264,175)).tobytes(),after.crop((187,149,264,175)).tobytes())
+                self.assertEqual(before.crop((280,139,367,372)).tobytes(),after.crop((280,139,367,372)).tobytes())
                 self.assertEqual(after.getpixel((0,0))[3],0)
 
     @unittest.skipUnless(importlib.util.find_spec('rlottie_python'), 'optional TGS renderer unavailable')

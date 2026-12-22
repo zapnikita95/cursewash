@@ -6,7 +6,7 @@ cases return None so the existing blur remains in place.
 from __future__ import annotations
 import json,re
 from pathlib import Path
-from russian_profanity import profanity_spans,normalize_token
+from russian_profanity import profanity_spans,normalize_token,is_elongated_blya
 
 ROOT=Path(__file__).resolve().parent
 FEEDBACK=ROOT/'approved_rewrite_feedback.json'
@@ -717,7 +717,7 @@ def _phrase_group(context,target,*,proposer,diagnostic,allow_fallback):
 
 def _is_blya_interjection(word,prefix,suffix,morph):
  """Distinguish a conversational filler from the noun used as an insult."""
- if word in {'бля','блять','блеать'}:return True
+ if word in {'бля','блять','блеать'} or is_elongated_blya(word):return True
  if word!='блядь':return False
  left=re.findall(r'[а-яё]+',prefix.casefold())
  right=re.findall(r'[а-яё]+',suffix.casefold())

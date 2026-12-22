@@ -9,6 +9,19 @@ from test_line_ocr import sample
 
 
 class ObsceneTextTests(unittest.TestCase):
+    def test_repeated_request_rows_including_fused_ocr_and_explicit_tail(self):
+        rows=[sample('ВЫЕБИ МЕНЯ'),sample('ВЫЕБИМЕНЯ В ПОПКУ')]
+        rows[0]['box']=[10,10,250,42]
+        rows[1]['box']=[10,180,250,210]
+        mark_obscene_lines(rows)
+        plans=plan_edits(rows,allow_model=False)
+        self.assertEqual([p['expected'] for p in plans],['ОБНИМИ МЕНЯ','ОБНИМИ МЕНЯ КРЕПКО'])
+        self.assertTrue(all(not p['unresolved'] for p in plans))
+        self.assertEqual(phrase_edits('ВЫЕБИ МЕНЯ В ЖОПУ')[0].replacement,'обними МЕНЯ крепко')
+        merged=sample('ВЫЕБИМЕНЯВПОПКУ')
+        mark_obscene_lines([merged])
+        self.assertEqual(plan_edits([merged],allow_model=False)[0]['expected'],'ОБНИМИ МЕНЯ КРЕПКО')
+
     def test_phrase_rewrite_uses_existing_line_plan(self):
         cases = [
             (['СКИНЬ СИСЬКИ'], ['СКИНЬ ФОТО']),
@@ -59,7 +72,9 @@ class ObsceneTextTests(unittest.TestCase):
         report=blur_detected(image,{'text':'скинь','x':25,'y':18,'width':70,'height':31},force_full=True)
         self.assertIsNotNone(report)
         self.assertNotEqual(before.crop((25,16,95,51)).tobytes(),image.crop((25,16,95,51)).tobytes())
-        self.assertEqual(before.crop((96,0,140,70)).tobytes(),image.crop((96,0,140,70)).tobytes())
+        self.assertGreater(report['box'][2],95)
+        right=report['box'][2]
+        self.assertEqual(before.crop((right,0,140,70)).tobytes(),image.crop((right,0,140,70)).tobytes())
 
 
 if __name__ == '__main__':

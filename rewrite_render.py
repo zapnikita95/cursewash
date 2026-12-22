@@ -5,14 +5,14 @@ retain the independently-produced blurred image on any failure. This does not
 judge the semantic quality of a proposed replacement.
 """
 from __future__ import annotations
-import os,math,re,subprocess,tempfile,sys,threading
+import math,re,subprocess,tempfile,sys,threading
 from pathlib import Path
 from PIL import Image,ImageDraw,ImageFont,ImageFilter
 import numpy as np
 import cv2
 from russian_profanity import profanity_spans
 
-FONT_ROOT=Path(os.environ.get('CURSEWASH_FONT_DIR', 'C:/Windows/Fonts'))
+FONT_ROOT=Path('C:/Windows/Fonts')
 _EDGE_INPAINT_SLOT=threading.BoundedSemaphore(1)
 
 def _valid_replacement(replacement):
@@ -688,6 +688,19 @@ def _baseline_repair_mask(shape, box, candidate, other_boxes=()):
  return mask
 
 
+def _restore_blur_footprint(source, blurred, candidate, other_boxes):
+ """Restore the complete fallback footprint before the verified glyph edit."""
+ result=blurred.copy()
+ bounds=candidate.get('blur_box')
+ if isinstance(bounds,(list,tuple)) and len(bounds)==4:
+  l,t,r,b=bounds
+  box=[max(0,math.floor(l)),max(0,math.floor(t)),min(source.width,math.ceil(r)),min(source.height,math.ceil(b))]
+  if box[0]<box[2] and box[1]<box[3]:
+   mask=_baseline_repair_mask((box[3]-box[1],box[2]-box[0]),box,candidate,other_boxes)
+   result.paste(source.crop(tuple(box)),tuple(box[:2]),Image.fromarray(mask.astype('uint8')*255))
+ return result
+
+
 def render_transparent_components_word(source, blurred, candidate, replacement, *, other_boxes=()):
  """Remove isolated text components without erasing crossing artwork or lines."""
  if source.mode!='RGBA' or blurred.mode!='RGBA' or source.size!=blurred.size:return None
@@ -763,7 +776,8 @@ def render_transparent_components_word(source, blurred, candidate, replacement, 
    new_pixels=np.asarray(layer.getchannel('A'))>35
    if np.any(retain&new_pixels) or np.any(protected&new_pixels):continue
    canvas.alpha_composite(layer)
-   result=blurred.copy();result.paste(canvas,tuple(box[:2]),Image.fromarray((erase|new_pixels|_baseline_repair_mask(erase.shape,box,candidate,other_boxes)).astype('uint8')*255))
+   result=_restore_blur_footprint(source,blurred,candidate,other_boxes)
+   result.paste(canvas,tuple(box[:2]),Image.fromarray((erase|new_pixels|_baseline_repair_mask(erase.shape,box,candidate,other_boxes)).astype('uint8')*255))
    # Verify only the newly occupied glyph region; neighboring artwork may
    # legitimately be in the surrounding crop.
    ly,lx=np.nonzero(new_pixels)
@@ -955,7 +969,8 @@ def render_outlined_photo_word(source,blurred,candidate,replacement,*,other_boxe
    overlay=Image.new('RGBA',region.size);ImageDraw.Draw(overlay).text((round(tx),round(ty)),replacement,font=face,fill=(255,255,255,255),stroke_width=stroke,stroke_fill=(0,0,0,255))
    ink=np.asarray(overlay.getchannel('A'))>0
    region.alpha_composite(overlay)
-   result=blurred.copy();result.paste(region,tuple(box[:2]),Image.fromarray((mask|ink|_baseline_repair_mask(mask.shape,box,candidate,other_boxes)).astype('uint8')*255))
+   result=_restore_blur_footprint(source,blurred,candidate,other_boxes)
+   result.paste(region,tuple(box[:2]),Image.fromarray((mask|ink|_baseline_repair_mask(mask.shape,box,candidate,other_boxes)).astype('uint8')*255))
    ly,lx=np.nonzero(ink);verification=[box[0]+int(lx.min()),box[1]+int(ly.min()),box[0]+int(lx.max())+1,box[1]+int(ly.max())+1]
    return result,{'method':'outlined_photo_local','box':box,'verify_box':verification,'font':font.name,'font_size':size,'stroke_width':stroke}
   return None

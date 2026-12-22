@@ -103,12 +103,20 @@ def _safe_token(token: str) -> bool:
 
 
 _QUESTION_FORMS = re.compile(r'^хул{1,2}[ие]$|^хуль$|^хуля$')
+_ELONGATED_BLYA = re.compile(r'^б+л+я+(?:ть|дь)?$')
 _HULYA_SUBJECTS = {'я','мы','ты','вы','он','она','оно','они'}
 _HULA_PREPOSITIONS = {'о','об','обо','к','ко','по','при','в','во'}
 
 
 def _is_hulya_question(following, has_previous: bool) -> bool:
     return normalize_token(following) in _HULYA_SUBJECTS if following else not has_previous
+
+
+def is_elongated_blya(token: str) -> bool:
+    """An entire emphatically stretched interjection, never a root substring."""
+    normalized = normalize_token(token)
+    return (normalized not in {'бля', 'блять', 'блядь'}
+            and bool(_ELONGATED_BLYA.fullmatch(normalized)))
 
 
 def _token_matches(text: str):
@@ -140,7 +148,7 @@ def is_profanity(text: str) -> bool:
             continue
         if _level.get() == 'extended' and _ROUGH.fullmatch(token):
             return True
-        if _QUESTION_FORMS.fullmatch(token) or _SHORT_YOB.fullmatch(token):
+        if _QUESTION_FORMS.fullmatch(token) or _SHORT_YOB.fullmatch(token) or is_elongated_blya(token):
             return True
         if any(pattern.fullmatch(token) for pattern,_ in _VULGAR_COMPOUNDS):
             return True
@@ -170,6 +178,8 @@ def profanity_spans(text: str):
         token=match.group()
         normalized=normalize_token(token)
         if not is_profanity(token): continue
+        if is_elongated_blya(token):
+            spans.append((match.start(),match.end()));continue
         # Track normalization expansion and combining marks back to source offsets.
         mapped=[]
         for index,ch in enumerate(token):
@@ -194,7 +204,7 @@ def profanity_spans(text: str):
         for hit in hits:
             start=hit.start()
             if hit.group().startswith(('ху','еб')):
-                for prefix in ('пере','раз','рас','под','при','вы','за','на','по','ни','от','об','до','у','о','с'):
+                for prefix in ('пере','раз','рас','под','при','вы','за','на','по','ни','от','об','до','у','о','а','с'):
                     if start >= len(prefix) and normalized[start-len(prefix):start] == prefix:
                         start-=len(prefix);break
             starts.append(start)

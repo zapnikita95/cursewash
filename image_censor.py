@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import csv
 import os
-import shutil
 from functools import lru_cache
 from io import BytesIO, StringIO
 import json
@@ -46,16 +45,14 @@ def easy_ocr(image: Image.Image) -> list[dict]:
 def tesseract_ocr(image: Image.Image, psm: str = '11', *, glyphs_if_profanity: bool = False, tessdata_dir=None, include_glyphs: bool = True) -> list[dict]:
     """Use the locally installed Tesseract, returning source-image coordinates."""
     root = Path(__file__).parent / 'ocr-tools' / 'tesseract'
-    bundled = root / 'tesseract.exe'
-    executable = os.environ.get('TESSERACT_CMD') or shutil.which('tesseract') or (str(bundled) if bundled.is_file() else None)
-    if not executable:
-        raise RuntimeError('Install Tesseract and Russian language data; set TESSERACT_CMD if needed.')
-    tessdata = str(tessdata_dir) if tessdata_dir is not None else (os.environ.get('TESSDATA_PREFIX') or (str(root / 'tessdata') if (root / 'tessdata').is_dir() else None))
-    data_args = ['--tessdata-dir', tessdata] if tessdata else []
+    executable = root / 'tesseract.exe'
+    if not executable.is_file():
+        raise RuntimeError('Tesseract is missing from the project OCR directory.')
     data = BytesIO()
     image.save(data, format='PNG')
+    tessdata = Path(tessdata_dir) if tessdata_dir is not None else root / 'tessdata'
     result = subprocess.run(
-        [str(executable), 'stdin', 'stdout', *data_args,
+        [str(executable), 'stdin', 'stdout', '--tessdata-dir', str(tessdata),
          '-l', 'rus', '--psm', str(psm), '-c', 'tessedit_create_tsv=1'],
         input=data.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         check=True, timeout=60, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -70,7 +67,7 @@ def tesseract_ocr(image: Image.Image, psm: str = '11', *, glyphs_if_profanity: b
         return words
     # Box output gives individual glyph locations when OCR can separate them.
     box_result = subprocess.run(
-        [str(executable), 'stdin', 'stdout', *data_args,
+        [str(executable), 'stdin', 'stdout', '--tessdata-dir', str(tessdata),
          '-l', 'rus', '--psm', str(psm), '-c', 'tessedit_create_boxfile=1'],
         input=data.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         check=True, timeout=60, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -142,82 +139,61 @@ def _obscure_patch(patch: Image.Image, letter_width: float, *, short: bool = Fal
     return small.resize(patch.size,Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=radius))
 
 
-def blur_detected(image: Image.Image, word: dict, *, force_full=False):
-    """Blur middle glyphs of each OCR word, preserving outer glyphs where possible."""
+def blur_detected(image: Image.Image, word: dict, *, force_full=False, horizontal_margin=True):
+    """Obscure every glyph of the detected span, including its outer strokes."""
     text=str(word.get('text',''))
-    if force_full:
-        x,y,w,h=(float(word[k]) for k in ('x','y','width','height'))
-        box=[max(0,math.floor(x)),max(0,math.floor(y)-2),
-             min(image.width,math.ceil(x+w)),min(image.height,math.ceil(y+h)+2)]
-        if box[0]>=box[2] or box[1]>=box[3]:return None
-        patch=image.crop(tuple(box))
-        image.paste(_obscure_patch(patch,w/max(1,len(text))),tuple(box[:2]))
-        return {'text':text,'box':box,'boxes':[box]}
-    spans=profanity_spans(text)
+    spans=[(0,len(text))] if force_full else profanity_spans(text)
     if not spans:return None
     x,y,w,h=(float(word[k]) for k in ('x','y','width','height'))
+    count=max(1,len(text))
+    margin=max(2,min(6,math.ceil(h*.08)))
     glyphs=word.get('glyphs',[])
-    boxes=[]
+    # Use aligned glyph boundaries only if they belong to this coordinate
+    # system. Otherwise derive partial compound boundaries from word width.
+    aligned=(len(glyphs)==len(text) and all(
+        x-3 <= g.get('left',-1) < g.get('right',-1) <= x+w+3
+        for g in glyphs) and all(a['left']<=b['left'] for a,b in zip(glyphs,glyphs[1:])))
+    merged=[]
     for start,end in spans:
-        short = end-start in (2, 3)
-        if short:
-            # Short words have little redundancy: hide at least one whole
-            # glyph, even when the neighboring letters are partly affected.
-            chosen = start+1
-            glyph = glyphs[chosen] if len(glyphs)>chosen else None
-            if glyph and x-3 <= glyph['left'] < glyph['right'] <= x+w+3:
-                margin=max(2.0,(glyph['right']-glyph['left'])*.22)
-                left=glyph['left']-margin
-                right=glyph['right']+margin
-            else:
-                count=max(1,len(text))
-                left=x+w*(chosen-.25)/count
-                right=x+w*(chosen+1.25)/count
-            left=max(x,left);right=min(x+w,right)
-        elif end-start <= 1:
-            left=math.floor(x+w*start/max(1,len(text)))
-            right=math.ceil(x+w*end/max(1,len(text)))
-        elif (len(glyphs)>=end and glyphs[start]['right'] < glyphs[end-1]['left']
-              and glyphs[start]['right']-glyphs[start]['left'] <= 2*w/max(1,end-start)
-              and glyphs[end-1]['right']-glyphs[end-1]['left'] <= 2*w/max(1,end-start)):
-            left,right=glyphs[start]['right'],glyphs[end-1]['left']
-            selected=glyphs[start:end]
-            # Tesseract can merge characters while still emitting the correct
-            # text: unusually wide interior boxes indicate unreliable splits.
-            # A clipped last glyph near the image edge is another warning.
-            typical=w/max(1,end-start)
-            merged=any(g['right']-g['left'] > 2.2*typical for g in selected)
-            last=selected[-1];first=selected[0]
-            edge_merged=(x+w >= image.width-1 and
-                         last['right']-last['left'] > 1.2*(first['right']-first['left']))
-            if merged or edge_merged:
-                right += (last['right']-last['left'])*.35
+        if merged and start<=merged[-1][1]:
+            merged[-1]=(merged[-1][0],max(end,merged[-1][1]))
         else:
-            n=max(1,len(text))
-            left=math.floor(x+w*(start+1)/n)
-            right=math.ceil(x+w*(end-1)/n)
-        top=max(0,math.floor(y)-2);bottom=min(image.height,math.ceil(y+h)+2)
-        # Connected artwork can stretch a few OCR glyph boxes far above the
-        # actual baseline. Use the other glyphs to constrain only clear
-        # outliers; otherwise preserve the original conservative bounds.
-        if len(glyphs)>=end and end-start>=4:
-            gs=[g for g in glyphs[start:end] if g.get('bottom',0)>g.get('top',0)]
-            if len(gs)>=4:
-                mt=statistics.median(g['top'] for g in gs)
-                mh=statistics.median(g['bottom']-g['top'] for g in gs)
-                outliers=[g for g in gs if g['top']<mt-.25*mh and g['bottom']-g['top']>1.35*mh]
+            merged.append((start,end))
+    boxes=[]
+    for start,end in merged:
+        left=x if start==0 else x+w*start/count
+        right=x+w if end==len(text) else x+w*end/count
+        if aligned:
+            if start>0:
+                left=max(x,(glyphs[start-1]['right']+glyphs[start]['left'])/2)
+            if end<len(text):
+                right=min(x+w,(glyphs[end-1]['right']+glyphs[end]['left'])/2)
+        # Outer margin is available at the detected word edge. An inner
+        # boundary may belong to a neutral compound component; protect it.
+        if horizontal_margin and start==0:left-=margin
+        if horizontal_margin and end==len(text):right+=margin
+        left=max(0,math.floor(left));right=min(image.width,math.ceil(right))
+        top=max(0,math.floor(y)-margin);bottom=min(image.height,math.ceil(y+h)+margin)
+        # An illustration touching several glyphs can inflate the detected
+        # vertical bounds. Retain the established outlier check for these
+        # cases while covering the full horizontal extent of the word.
+        if aligned and end-start>=4:
+            vertical=[g for g in glyphs[start:end] if g.get('bottom',0)>g.get('top',0)]
+            if len(vertical)>=4:
+                typical_top=statistics.median(g['top'] for g in vertical)
+                typical_height=statistics.median(g['bottom']-g['top'] for g in vertical)
+                outliers=[g for g in vertical if g['top']<typical_top-.25*typical_height
+                          and g['bottom']-g['top']>1.35*typical_height]
                 if len(outliers)>=2:
-                    top=max(top,math.floor(mt-.02*mh)-2)
-        left=max(0,int(left));right=min(image.width,int(right))
+                    top=max(top,math.floor(typical_top-.02*typical_height)-margin)
         if left>=right or top>=bottom:continue
         patch=image.crop((left,top,right,bottom))
-        blurred=_obscure_patch(patch,w/max(1,len(text)),short=short)
+        blurred=_obscure_patch(patch,w/count,short=end-start<=3)
         image.paste(blurred,(left,top))
         boxes.append([left,top,right,bottom])
     if not boxes:return None
     bound=[min(b[0] for b in boxes),min(b[1] for b in boxes),max(b[2] for b in boxes),max(b[3] for b in boxes)]
     return {'text':text,'box':bound,'boxes':boxes}
-
 
 
 def _confirm_large_short_rotated(scan, word, image_size, *, force=False):
