@@ -4,10 +4,27 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image, ImageDraw
 
-from line_image_pipeline import _recover_occluded_caption, _occluded_blur
+from line_image_pipeline import _recover_occluded_caption, _occluded_blur, _scale_occluded_glyph
 
 
 class OcclusionRecoveryTests(unittest.TestCase):
+    def test_descender_does_not_shrink_other_capital_letters(self):
+        import cv2
+        from line_style import fonts
+        font='Oswald:700'
+        if font not in fonts():
+            self.skipTest('Oswald font unavailable')
+        glyph=_scale_occluded_glyph(font,'БЕДЕ',67,247,343)
+        self.assertIsNotNone(glyph)
+        self.assertGreater(glyph.shape[0],67)
+        _,_,stats,_=cv2.connectedComponentsWithStats((glyph>.43).astype(np.uint8),8)
+        components=sorted((x,y,h) for x,y,w,h,area in stats[1:] if area>100)
+        self.assertEqual(len(components),4)
+        for i in (0,1,3):
+            self.assertLessEqual(abs(components[i][2]-67),1)
+            self.assertLessEqual(abs(components[i][1]-components[0][1]),1)
+        self.assertGreater(components[2][2],67)
+
     def setUp(self):
         self.image = Image.new('RGBA', (340, 200), '#ad7e2a')
         self.left = {'text': 'ЯВПИ', 'box': [5, 5, 185, 65], 'confidence': .94,

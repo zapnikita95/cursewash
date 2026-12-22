@@ -157,10 +157,25 @@ def _occluded_blur(current, word):
     return {'text':word['text'],'box':word['box'],'boxes':[word['box']],'foreground_preserved':True}
 
 
+def _scale_occluded_glyph(font, text, cap_height, width_hint, max_width):
+    """Scale to the measured capital height, leaving room for descenders."""
+    import cv2
+    from line_style import glyph_mask,tight
+    word_crop=tight(glyph_mask(font,text))
+    cap_crop=tight(glyph_mask(font,'Н'))
+    if word_crop is None or cap_crop is None:return None
+    glyph,_=word_crop
+    cap,_=cap_crop
+    scale=cap_height/cap.shape[0]
+    width=min(max_width,max(round(glyph.shape[1]*scale),width_hint))
+    height=round(glyph.shape[0]*scale)
+    if width<=0 or height<=0:return None
+    return cv2.resize(glyph,(width,height),interpolation=cv2.INTER_AREA).astype(np.float32)/255
+
+
 def _render_occluded(current,line,word):
     """Try local layered text only when OCR can verify the composited caption."""
     import cv2
-    from line_style import glyph_mask,tight
     l,t,r,b=word['box']
     original=np.asarray(current).copy()
     foreground=_occluded_foreground(original,word['box'])
@@ -202,9 +217,6 @@ def _render_occluded(current,line,word):
         return None
     if not style or style['score']<.62:return None
     new_text=word['obscene_phrase']['replacement'].upper()
-    glyph_crop=tight(glyph_mask(style['font'],new_text))
-    if glyph_crop is None:return None
-    glyph,_=glyph_crop
     # Locate the old bright letters independently of their shadow. Near
     # the occluder, partially interrupted letters may have detached lower
     # fragments. Include those only within the observed text lane.
@@ -226,13 +238,13 @@ def _render_occluded(current,line,word):
     for i,(x,y,w,hh,area) in enumerate(stats[1:],1):
         if area>=6 and hh>=2 and y<=bottom+gh*.23 and x>=old_left-2 and x+w<=old_right+5:
             letters|=labels==i
-    natural_width=round(gh*glyph.shape[1]/glyph.shape[0])
-    width=min(r-l-8,max(natural_width,round((old_right-old_left)*len(new_text)/max(1,len(word['text'])))))
-    if width<=0:return None
-    glyph=cv2.resize(glyph,(width,gh),interpolation=cv2.INTER_AREA).astype(np.float32)/255
+    width_hint=round((old_right-old_left)*len(new_text)/max(1,len(word['text'])))
+    glyph=_scale_occluded_glyph(style['font'],new_text,gh,width_hint,r-l-8)
+    if glyph is None or top+glyph.shape[0]>h:return None
+    glyph_height,width=glyph.shape
     alpha=np.zeros(foreground.shape,np.float32)
     left=max(4,min(r-l-width-4,old_left+4))
-    alpha[top:bottom,left:left+width]=glyph
+    alpha[top:top+glyph_height,left:left+width]=glyph
     unoccluded=alpha.copy()
     alpha[foreground]=0
     # Recover the old text shadow as part of the edit, rather than leaving
@@ -316,6 +328,7 @@ def _render_occluded(current,line,word):
         if _key(read)!=_key(new_text) or score<.85:return None
     return proposed,{'box':word['box'],'font':style['font'],'foreground_preserved':True,
                      'occluded_output_exact_ocr':exact,'occluded_glyph_height_px':gh,
+                     'occluded_raster_height_px':glyph_height,
                      'occluded_background_mask_pixels':int(np.count_nonzero(outer))}
 
 
