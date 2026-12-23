@@ -822,7 +822,7 @@ def _blur(current,line,word,neighbours=()):
                 proposed,bounds=plane.commit(current,np.asarray(patch),mask)
                 if bounds is not None:
                     current.paste(proposed)
-                    return {'text':word['text'],'box':bounds,'boxes':[bounds]}
+                    return {'text':word['text'],'normalized':word.get('normalized') or word['text'],'box':bounds,'boxes':[bounds]}
     except Exception:
         pass
     l,t,r,b=box
@@ -1081,10 +1081,10 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                 if result:
                     current,evidence=result
                     replacement=semantic_edit['replacement'] if semantic_edit else word['obscene_phrase']['replacement']
-                    report['rewritten'].append({'text':word['text'],'replacement':replacement,
+                    report['rewritten'].append({'text':word['text'],'normalized':word.get('normalized') or word['text'],'replacement':replacement,
                                                 'basis':'occluded_layered_rewrite',
                                                 **({'semantic_basis':semantic_edit['basis']} if semantic_edit else {}),**evidence})
-                    report['censored'].append({'text':word['text'],'box':word['box']})
+                    report['censored'].append({'text':word['text'],'normalized':word.get('normalized') or word['text'],'box':word['box']})
                     pending=[]
                 else:
                     diagnostics['render_hold']+=len(line_targets)
@@ -1159,10 +1159,10 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                             if len(style_cache)>24:style_cache.pop(next(iter(style_cache)))
                         for edit,evidence in rendered:
                             for word in edit['targets']:
-                                record={'text':word['text'],'replacement':edit['replacement'],
+                                record={'text':word['text'],'normalized':word.get('normalized') or word['text'],'replacement':edit['replacement'],
                                         'basis':edit['basis'],**evidence}
                                 report['rewritten'].append(record)
-                                report['censored'].append({'text':word['text'],'box':evidence['box']})
+                                report['censored'].append({'text':word['text'],'normalized':word.get('normalized') or word['text'],'box':evidence['box']})
                         pending=[]
             else:
                 diagnostics['no_candidate']+=len(plan['unresolved'])
@@ -1194,7 +1194,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
                 # replacement, however, and must be censored and reported.
                 failed=[record for record in report['rewritten'] if
                         _overlap(word['box'],record['box'])>.45 and
-                        _key(normalize_profanity(record['text']))==_key(word['normalized'])]
+                        _key(normalize_profanity(record.get('normalized') or record['text']))==_key(word['normalized'])]
                 if not failed:continue
                 match=_blur(current,line,word,remaining)
                 if match:

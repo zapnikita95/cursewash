@@ -20,6 +20,30 @@ class RussianProfanityTests(unittest.TestCase):
         for word in ('хлебааать','небесааа','зебра'):
             self.assertFalse(is_profanity(word))
 
+    def test_arbitrary_repeated_letters_preserve_original_full_offsets(self):
+        for count in (3,6,37,1000):
+            for word in ('ЕБ'+'А'*count+'ТЬ','БЛ'+'Я'*count,'БЛ'+'Я'*count+'ТТЬ',
+                         'Н'+'А'*count+'ХУЯ','ПИЗД'+'Е'*count+'Ц'):
+                with self.subTest(count=count,word=word[:20]):
+                    self.assertTrue(is_profanity(word))
+                    self.assertEqual(profanity_spans('! '+word+' ?'),[(2,2+len(word))])
+            for word in ('хлеб'+'а'*count+'ть','бл'+'я'*count+'ха','о'+'о'*count+'чень'):
+                self.assertFalse(is_profanity(word),word)
+
+    def test_vyeb_productive_family_full_word_spans(self):
+        forms=('выебать','выебу','выебешь','выебет','выебем','выебете','выебут',
+               'выеби','выебите','выебал','выебала','выебало','выебали','выебав','выебавший',
+               'выебанный','выебанная','выебан','выебаны','выебаться','выебусь','выебешься',
+               'выебись','выебнувшись','выебнувшийся','выебнуться','выебнулся','выебнулась',
+               'выёбывать','выёбываю','выёбывай','выёбывающий','выёбываться','выёбывайся',
+               'выёбывающийся','выебоны','выебов')
+        for word in forms:
+            with self.subTest(word=word):
+                self.assertTrue(is_profanity(word))
+                self.assertEqual(profanity_spans(word),[(0,len(word))])
+        for word in ('выбегать','выбирать','выезжать','выбирать','выехать','выемка','въезжать'):
+            self.assertFalse(is_profanity(word),word)
+
     def test_optional_rough_words_and_thread_isolation(self):
         from concurrent.futures import ThreadPoolExecutor
         import threading

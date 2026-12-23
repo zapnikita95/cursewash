@@ -1475,9 +1475,20 @@ def _color_recheck_lines(lines, source):
 
 def _cursive_caption_recheck(line, source):
     """Resolve Latin-shaped Cyrillic handwriting with a second script reading."""
-    if len(line['words'])!=1 or line['confidence']>=.82:
+    if len(line['words'])!=1:
         return line
     word=line['words'][0]
+    literal=word['text'].casefold()
+    # Decorative capital П can be mistaken for Т/Л/Н. In that case the
+    # remaining root and inflection are intact. Do not repair a dictionary
+    # word or rely on a nearest-word guess; demand direct, repeated reads.
+    if (not word['profane'] and word.get('box') and line['confidence']<.92
+            and re.fullmatch(r'[тлн]изд[а-яё]{1,6}',literal)
+            and not _known_word(literal)):
+        candidate='п'+literal[1:]
+        if is_profanity(candidate):
+            return _initial_cursive_recheck(line,source,candidate)
+    if line['confidence']>=.82:return line
     if word['profane'] or not word.get('box') or not re.fullmatch(r'[A-Za-z0-9]{5,12}',word['text']):
         return line
     candidate=word['text'].casefold().translate(_CURSIVE_VISUAL).replace('z','з')
@@ -1509,6 +1520,69 @@ def _cursive_caption_recheck(line, source):
     except (LineOCRError,OSError,RuntimeError):return line
     resolved=dict(word,normalized='пиздец',profane=True,contextual_correction='cursive_script_consensus')
     return dict(line,words=[resolved],uncertain=True,contextual_correction='cursive_script_consensus')
+
+
+def _initial_cursive_recheck(line,source,target):
+    """Confirm a visual first-letter alias with two contrast reads and suffix evidence."""
+    import cv2,numpy as np
+    from PIL import Image,ImageOps
+    from image_censor import tesseract_ocr
+    l,t,r,b=line['box'];h=b-t
+    if h<12 or r-l<1.6*h:return line
+    # Remove one pixel of detector padding, preserving the original boxes.
+    x1,y1=l+1,t+max(1,round(h*.025))
+    x2,y2=r,b-max(1,round(h*.015))
+    if x2<=x1 or y2<=y1:return line
+    crop=source.crop((x1,y1,x2,y2)).convert('RGB')
+    pixels=np.asarray(crop)
+    grey=cv2.cvtColor(pixels,cv2.COLOR_RGB2GRAY)
+    rim=np.concatenate((pixels[0],pixels[-1],pixels[:,0],pixels[:,-1]))
+    background=tuple(int(x) for x in np.median(rim,axis=0))
+    # Raw fill colour, scaled glyphs and two greyscale masks complement
+    # each other on outlined/lightly coloured cursive lettering.
+    scale=crop.resize((crop.width*2,crop.height*2),Image.Resampling.LANCZOS)
+    masks=[]
+    for threshold,close in ((100,False),(170,True),(100,True)):
+        ink=np.uint8(grey<threshold)*255
+        if close:ink=cv2.morphologyEx(ink,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
+        masks.append(Image.fromarray(255-ink).convert('RGB'))
+    border=max(4,round(h*.08))
+    variants=[ImageOps.expand(crop,border=border,fill=background),
+              ImageOps.expand(scale,border=border,fill=background)]
+    variants.extend(ImageOps.expand(mask,border=border,fill=255) for mask in masks)
+    # On a narrow caption the detector may include nearly the whole
+    # canvas. A full-lane read with slightly wider context avoids cutting
+    # the decorative initial or terminal descender on these small images.
+    full=source.crop((max(0,l-2),max(0,t-1),min(source.width,r+2),min(source.height,b+1))).convert('RGB')
+    variants.extend((full,full.resize((full.width*2,full.height*2),Image.Resampling.LANCZOS)))
+    def key(text):
+        # d is a common mixed-script reading of cursive д. The final
+        # comparison still requires the entire remaining root and ending.
+        return ''.join(char for char in text.casefold().translate(_CURSIVE_VISUAL).replace('d','д').replace('z','з') if char.isalnum())
+    direct=[];independent=[]
+    try:
+        for variant in variants:
+            text,confidence=recognize_crop(variant,language='cyrillic')
+            if text.strip().casefold().startswith('п') and key(text)==target and confidence>=.50:
+                direct.append(confidence)
+            other,other_confidence=recognize_crop(variant,language='eslav')
+            if other_confidence>=.35:independent.append(key(other))
+            if len(direct)>=2 and max(direct)>=.56 and any(
+                    value.endswith(target[1:]) and len(value)<=len(target)+1 for value in independent):break
+        if len(direct)<2 or max(direct)<.56:return line
+        suffix=target[1:]
+        # A separate OCR recognizer must preserve the whole suffix.
+        # If both recognizers disagree, try Tesseract before accepting.
+        if not any(value.endswith(suffix) and len(value)<=len(target)+1 for value in independent):
+            for variant in (variants[0],variants[-1]):
+                pixels2=variant.resize((variant.width*2,variant.height*2),Image.Resampling.LANCZOS)
+                independent.extend(key(hit['text']) for hit in tesseract_ocr(pixels2,psm='7',include_glyphs=False)
+                                   if hit.get('confidence',0)>=.20)
+        if not any(value.endswith(suffix) and len(value)<=len(target)+1 for value in independent):return line
+    except (LineOCRError,OSError,RuntimeError):return line
+    word=dict(line['words'][0],normalized=target,profane=True,contextual_correction='cursive_initial_consensus',
+              correction_confidence=round(max(direct),4))
+    return dict(line,words=[word],uncertain=True,contextual_correction='cursive_initial_consensus')
 
 
 def _warm_caption_recheck(line, source):

@@ -347,6 +347,30 @@ class RewriteFrameFactoryTest(unittest.TestCase):
 
 
 class OrdinaryAnimationTests(unittest.TestCase):
+    def test_caption_track_prefers_representative_contour_to_extreme_first_fill(self):
+        from video_sticker import _AnimationCaptionStabilizer
+        with tempfile.TemporaryDirectory(dir=str(Path(__file__).parent)) as temp:
+            folder=Path(temp);track=_AnimationCaptionStabilizer();outputs=[]
+            box=[5,5,45,20]
+            for index in range(4):
+                src=folder/f'{index}.png';dst=folder/f'out{index}.png'
+                frame=Image.new('RGBA',(50,25),(index,0,0,255));frame.save(src)
+                ImageDraw.Draw(frame).rectangle(box,fill=(10+index,0,0,255));frame.save(dst)
+                report={'censored':[{'text':'Пиздец','box':box}],
+                        'rewritten':[{'text':'Пиздец','replacement':'Капец','box':box}]}
+                track.remember(src,dst,report,frame.size);outputs.append(dst)
+            # Frame 0 is an extreme fill, and fails the strict contour
+            # comparison with frames 1 and 3. Frame 2 matches all directly.
+            def same(first,second):return first==second or 2 in (first,second)
+            with patch('video_sticker._caption_features',side_effect=lambda pixels:int(pixels[0,0,0])), \
+                 patch('video_sticker._same_caption',side_effect=same):
+                track.finalize()
+            with Image.open(outputs[0]) as first:
+                for path in outputs[1:]:
+                    with Image.open(path) as output:
+                        self.assertEqual(output.crop(box).tobytes(),first.crop(box).tobytes())
+                self.assertEqual(first.getpixel((0,0)),(0,0,0,255))
+
     def test_caption_track_stabilizes_missed_blurred_and_different_font_frames(self):
         from PIL import ImageFont
         from video_sticker import censor_animation,make_rewrite_frame_censor
@@ -367,13 +391,14 @@ class OrdinaryAnimationTests(unittest.TestCase):
             def rewrite(source,destination,**kwargs):
                 i=int(source.stem)-1
                 frame=Image.open(source).convert('RGBA')
-                report={'censored':[],'rewritten':[],'recognized':['Пиздец' if i<4 else 'Привет']}
+                reading=('Тиздец','Лиздец','Тиздец','Пиздец','Привет')[i]
+                report={'censored':[],'rewritten':[],'recognized':[reading]}
                 if i in (1,2,3):
                     draw=ImageDraw.Draw(frame);draw.rectangle(box,fill='pink')
-                    report['censored']=[{'text':'Пиздец','box':box}]
+                    report['censored']=[{'text':reading,'normalized':'пиздец','box':box}]
                     if i!=2:
                         draw.text((17 if i==1 else 28,12),'Капец',font=font,fill='purple' if i==1 else 'red')
-                        report['rewritten']=[{'text':'Пиздец','replacement':'Капец','box':box,'font':'ariali.ttf'}]
+                        report['rewritten']=[{'text':reading,'normalized':'пиздец','replacement':'Капец','box':box,'font':'ariali.ttf'}]
                 report['rewrite_unresolved']=int(i==2)
                 frame.save(destination);reports.append(report);return report
             diagnostics=[]

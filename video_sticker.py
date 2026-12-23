@@ -432,13 +432,14 @@ class _AnimationCaptionStabilizer:
             groups.setdefault(box,[]).append(record)
         result=[]
         for box,records in groups.items():
-            identities=frozenset(_caption_identity(x.get('text','')) for x in records)
+            def identity(record):return _caption_identity(record.get('normalized') or record.get('text',''))
+            identities=frozenset(identity(x) for x in records)
             if not all(identities):continue
             rewrites=[r for r in report.get('rewritten',[])
                       if _caption_box(r,size) is not None and _caption_overlap(box,_caption_box(r,size))>=.8
-                      and _caption_identity(r.get('text','')) in identities]
-            verified=all(any(_caption_identity(r.get('text',''))==identity and r.get('replacement')
-                             for r in rewrites) for identity in identities)
+                      and identity(r) in identities]
+            verified=all(any(identity(r)==value and r.get('replacement')
+                             for r in rewrites) for value in identities)
             result.append({'box':box,'identity':identities,'records':records,
                            'rewritten':rewrites,'verified':verified})
         return result
@@ -505,8 +506,7 @@ class _AnimationCaptionStabilizer:
                 if entry_index in claimed[index]:continue
                 box=anchor['box'];left,top,right,bottom=box
                 if any(_caption_overlap(box,prior)>0 for prior in committed[index]):continue
-                reference=_caption_features(source_pixels(index)[top:bottom,left:right])
-                members={index:(entry_index,anchor)}
+                possible={index:(entry_index,anchor)}
                 for step in (-1,1):
                     candidate=index+step
                     while 0<=candidate<len(self.frames):
@@ -515,10 +515,31 @@ class _AnimationCaptionStabilizer:
                         if len(hits)>1 or any(j in claimed[candidate] or item['identity']!=anchor['identity'] for j,item in hits):break
                         if not hits and self._conflicting_clean_read(self.frames[candidate][2],anchor):break
                         if self.frames[candidate][3]!=self.frames[index][3]:break
-                        if not _same_caption(reference,_caption_features(source_pixels(candidate)[top:bottom,left:right])):break
-                        members[candidate]=hits[0] if hits else None
+                        possible[candidate]=hits[0] if hits else None
                         candidate+=step
+                if len(possible)<2:continue
+
+                @lru_cache(maxsize=12)
+                def features(i):return _caption_features(source_pixels(i)[top:bottom,left:right])
+
+                # The first frame can have an unusually light or dark fill.
+                # Choose a representative source contour from the window,
+                # still requiring a direct visual match for every member.
+                ordered=sorted(possible)
+                probes=sorted(set([index]+[ordered[round(k*(len(ordered)-1)/6)] for k in range(7)]))
+                seed=features(index)
+                references=[i for i in probes if possible[i] and (i==index or _same_caption(features(i),seed))]
+                reference_frame=max(references,key=lambda i:sum(_same_caption(features(i),features(j)) for j in probes))
+                reference=features(reference_frame)
+                members={index:(entry_index,anchor)}
+                for step in (-1,1):
+                    candidate=index+step
+                    while candidate in possible and _same_caption(reference,features(candidate)):
+                        members[candidate]=possible[candidate]
+                        candidate+=step
+                features.cache_clear()
                 if len(members)<2:continue
+                if reference_frame not in members:continue
                 if len({self.output_identities[i] for i in members})==1:continue
                 detected=[(i,item) for i,hit in members.items() if hit for _,item in [hit]]
                 # Prefer a complete independently verified rewrite. Never
@@ -537,10 +558,10 @@ class _AnimationCaptionStabilizer:
                        any(_caption_overlap(patch,item['box'])>0 for item in observations[i])
                        for i in members):continue
                 dl,dt,dr,db=patch
-                expanded_reference=_caption_features(source_pixels(donor_frame)[dt:db,dl:dr])
-                if (patch!=box or donor_frame!=index) and any(
+                expanded_reference=_caption_features(source_pixels(reference_frame)[dt:db,dl:dr])
+                if patch!=box and any(
                         not _same_caption(expanded_reference,_caption_features(source_pixels(i)[dt:db,dl:dr]))
-                        for i in members if i!=donor_frame):continue
+                        for i in members if i!=reference_frame):continue
                 with Image.open(self.frames[donor_frame][1]) as image:stable=image.convert('RGBA').crop(patch)
                 for i,hit in members.items():
                     if hit:claimed[i].add(hit[0])

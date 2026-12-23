@@ -18,7 +18,7 @@ _PHOTO = re.compile(
     r'\b(?P<verb>скинь|кинь|пришли|покажи|отправь|сфотка[йи]|да[йи])'
     r'(?P<between>(?:\s+(?:мне|нам|ему|ей|им|свои|свою|твои|пожалуйста|уже)){0,3})'
     r'\s+(?:сиськ[иу]|нюдсы?|дикпик[и]?|гол(?:ые|ую|ый)\s+(?:фот\w*|грудь))\b', re.I)
-_PROPOSITION = re.compile(r'\b(?:трахни|оттрахай|выеби|отеби)\s*(?P<person>меня|нас|е[ёе]|его|их)'
+_PROPOSITION = re.compile(r'\b(?P<verb>трахни(?:те)?|оттрахай(?:те)?|вы[её]б(?:ни|и)(?:те)?|от[её]би(?:те)?)\s*(?P<person>меня|нас|е[ёе]|его|их|тебя|вас)'
                           r'(?:\s*в\s*(?P<destination>жопу|попку|попу|задницу))?\b', re.I)
 _INVITE = re.compile(
     r'\b(?P<act>трах(?:аться|аца|атся)|потрахаться)\s+(?P<suffix>будем|хочешь|хотите|дава[йи])\b'
@@ -44,7 +44,8 @@ def phrase_edits(text: str, following: str = '') -> list[ObsceneEdit]:
         between = re.sub(r'\bсвою\b', 'своё', match.group('between'), flags=re.I)
         add(match, match.group('verb') + between + ' фото')
     for match in _PROPOSITION.finditer(text):
-        add(match, 'обними ' + match.group('person') + (' крепко' if match.group('destination') else ''))
+        verb='обнимите' if match.group('verb').casefold().endswith('те') else 'обними'
+        add(match, verb + ' ' + match.group('person') + (' крепко' if match.group('destination') else ''))
     for match in _INVITE.finditer(text):
         replacement = ('обниматься ' + match.group('suffix') if match.group('act')
                        else match.group('prefix') + ' обниматься')

@@ -33,6 +33,33 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_decorative_cyrillic_initial_needs_two_direct_reads_and_independent_suffix(self):
+        source=Image.new('RGB',(500,300),'pink')
+        for alias in ('Тиздец','Лиздец'):
+            line=sample(alias,confidence=.70)
+            reads=[('Пиздец',.82),('Лиздец',.64),('Пиздец',.71),('Тиздец',.58)]
+            with patch.object(ocr,'recognize_crop',side_effect=reads):
+                result=ocr._cursive_caption_recheck(line,source)
+            word=result['words'][0]
+            self.assertTrue(word['profane'])
+            self.assertEqual(word['normalized'],'пиздец')
+            self.assertEqual(result['text'],alias)
+            for key in ('text','start','end','box'):
+                self.assertEqual(word[key],line['words'][0][key])
+        line=sample('Лиздец',confidence=.70)
+        with patch.object(ocr,'recognize_crop',return_value=('Лиздец',.85)):
+            self.assertIs(ocr._cursive_caption_recheck(line,source),line)
+        with patch.object(ocr,'recognize_crop',side_effect=[('Пиздец',.88),('Лиздец',.64)]+[('Лиздец',.67)]*12):
+            self.assertIs(ocr._cursive_caption_recheck(line,source),line)
+        reads=[('Пиздец',.80),('Лизать',.71)]*7
+        with patch.object(ocr,'recognize_crop',side_effect=reads), \
+             patch('image_censor.tesseract_ocr',return_value=[{'text':'Лизать','confidence':.90}]):
+            self.assertIs(ocr._cursive_caption_recheck(line,source),line)
+        clean=sample('Лизать',confidence=.71)
+        with patch.object(ocr,'recognize_crop') as recognize:
+            self.assertIs(ocr._cursive_caption_recheck(clean,source),clean)
+            recognize.assert_not_called()
+
     def test_cursive_alias_requires_cyrillic_and_independent_confirmation(self):
         source=Image.new('RGB',(500,300),'white')
         line=sample('nuzgeuo',confidence=.71)

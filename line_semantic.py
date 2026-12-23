@@ -15,13 +15,15 @@ from rewrite_policy import (
     _noun_intent, _noun_inflected, _attack_intent, _attack_fallback,
     _is_blya_interjection, _partial_final_blya, _split_merged_token, _discourse_contract, model_semantic_supported,
 )
-from russian_profanity import profanity_spans
+from russian_profanity import emphatic_profanity, profanity_spans
 
 
 # These are standalone speech acts, not literal actions.  Their meaning spans
 # the complete utterance, so retaining the surrounding words would be wrong.
 _EXCLAMATIONS = (
-    (re.compile(r'\s*[её]ба+ть\s+мой\s+рот(?:\s+наху[йи])?\s*[!?….,]*\s*', re.I),
+    (re.compile(r'\s*[её]ба+ть\s+мой\s+рот\s+наху[йи]\s*[!?….,]*\s*', re.I),
+     'Офигеть мой рот, блин'),
+    (re.compile(r'\s*[её]ба+ть\s+мой\s+рот\s*[!?….,]*\s*', re.I),
      'Ничего себе'),
     (re.compile(r'\s*в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]бать\s*[!?….,]*\s*', re.I),
      'Да что ж такое'),
@@ -62,8 +64,10 @@ _EMBEDDED_IDIOMS=(
 
 _CROSS_MOUTH_LEFT=re.compile(r'(?<!\w)в\s+рот(?:\s+(?:его|её|ее|их|тебя|меня))?\s*$',re.I)
 _CROSS_MOUTH_RIGHT=re.compile(r'^\s*[её]б(?:ать|ись)(?!\w)(?=[!?….,\s]*$)',re.I)
-_CROSS_SURPRISE_LEFT=re.compile(r'^\s*[её]ба+ть\s+мой\s*$',re.I)
-_CROSS_SURPRISE_RIGHT=re.compile(r'^\s*рот\s+наху[йи][!?….,\s]*$',re.I)
+_CROSS_SURPRISE_LEFT=re.compile(r'^\s*(?P<verb>[её]+б+а+т+ь+)\s+мой\s*$',re.I)
+# A fragment of a screen timestamp may be appended to the second OCR row.
+# It is not part of the speech act and must remain outside the semantic edit.
+_CROSS_SURPRISE_RIGHT=re.compile(r'^\s*рот\s+(?P<particle>наху[йи])(?:[!?….,\s]*)(?::\d{2})?\s*$',re.I)
 _CONTACT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s+об\s+хуй(?!\w)',re.I)
 _CONTACT_LEFT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s*$',re.I)
 _CONTACT_RIGHT=re.compile(r'^\s*об\s+(?P<contact>хуй)(?!\w)',re.I)
@@ -122,10 +126,12 @@ def mark_cross_line_idioms(lines):
     for left,right in zip(lines,lines[1:]):
         # A top/bottom meme caption may deliberately surround the subject.
         # Join only the complete, distinctive exclamation on two verified rows.
-        if (_CROSS_SURPRISE_LEFT.fullmatch(left['text']) and _CROSS_SURPRISE_RIGHT.fullmatch(right['text'])
+        surprise_left=_CROSS_SURPRISE_LEFT.fullmatch(left['text'])
+        surprise_right=_CROSS_SURPRISE_RIGHT.fullmatch(right['text'])
+        if (surprise_left and surprise_right
                 and all(not row.get('uncertain') and row.get('confidence',0)>=.78 for row in (left,right))):
-            specs=((left,0,len(left['text'].rstrip()),'да как такое'),
-                   (right,0,len(right['text'].rstrip('!?…., ')),'возможно'))
+            specs=((left,surprise_left.start('verb'),surprise_left.end('verb'),'офигеть'),
+                   (right,surprise_right.start('particle'),surprise_right.end('particle'),'блин'))
             selected=[_span_words(row,start,end) for row,start,end,_ in specs]
             if all(selected) and all(any(word.get('profane') for word in words) for words in selected):
                 for (_,start,end,replacement),words in zip(specs,selected):
@@ -204,6 +210,7 @@ def _canonical_text(line):
                 canonical=original
             if not profanity_spans(canonical):
                 canonical=original
+            canonical=emphatic_profanity(canonical) or canonical
             canonical = _case_like(canonical,original)
         parts.extend((prefix,canonical))
         offset=length+len(prefix)

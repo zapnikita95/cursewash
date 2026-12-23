@@ -6,7 +6,7 @@ cases return None so the existing blur remains in place.
 from __future__ import annotations
 import json,re
 from pathlib import Path
-from russian_profanity import profanity_spans,normalize_token,is_elongated_blya
+from russian_profanity import profanity_spans,normalize_token,is_elongated_blya,emphatic_profanity
 
 ROOT=Path(__file__).resolve().parent
 FEEDBACK=ROOT/'approved_rewrite_feedback.json'
@@ -511,13 +511,68 @@ _PRAISE_STEM=re.compile(r'^п[ие]здат(?:еньк)?',re.I)
 
 
 
+def _vyeb_replacement(word,suffix):
+ """Regular prefixed verb families, retaining tense, person and reflexivity."""
+ if not word.startswith('выеб'):return None
+ if re.match(r'^\s*(?:меня|нас|его|ее|её|их|тебя|вас)\b',suffix,re.I):
+  if word in {'выеби','выебни'}:return 'обними'
+  if word in {'выебите','выебните'}:return 'обнимите'
+ # Habitual reflexive actions describe showing off; the non-reflexive
+ # family describes an ongoing action directed at someone else.
+ adj=r'(?:'+_ADJECTIVE_ENDING+r'|ею|ою)'
+ participle=r'(?:ющ|вш)'+adj
+ habitual=re.fullmatch(r'выебыва(ться|юсь|ешься|ется|емся|етесь|ются|йся|йтесь|лся|лась|лось|лись|ясь|вшись|'+participle+r'ся)',word)
+ if habitual:return 'выпендрива'+habitual.group(1)
+ habitual=re.fullmatch(r'выебыва(ть|ю|ешь|ет|ем|ете|ют|л[аио]?|й|йте|я|в|вши|'+participle+r')',word)
+ if habitual:return 'унижа'+habitual.group(1)
+ reflexive=re.fullmatch(r'выеб(аться|усь|ешься|ется|емся|етесь|утся|ись|итесь|ался|алась|алось|ались)',word)
+ if reflexive:
+  return 'покрас'+{'аться':'оваться','усь':'уюсь','ешься':'уешься','ется':'уется',
+          'емся':'уемся','етесь':'уетесь','утся':'уются','ись':'уйся','итесь':'уйтесь',
+          'ался':'овался','алась':'овалась','алось':'овалось','ались':'овались'}[reflexive.group(1)]
+ reflexive=re.fullmatch(r'выебн(уться|усь|ешься|ется|емся|етесь|утся|ись|итесь|улся|улась|улось|улись|увшись|увш'+adj+r'ся)',word)
+ if reflexive:
+  tail=reflexive.group(1)
+  replacements={'уться':'оваться','усь':'уюсь','ешься':'уешься','ется':'уется','емся':'уемся',
+                'етесь':'уетесь','утся':'уются','ись':'уйся','итесь':'уйтесь'}
+  return 'покрас'+replacements.get(tail,'ова'+tail[1:] if tail.startswith('у') else tail)
+ # Some OCR and colloquial spellings conjugate it as if it were a regular
+ # -ать verb. Handle those endings too, without relaxing the lexical gate.
+ colloquial=re.fullmatch(r'выеба(ю|ешь|ет|ем|ете|ют|й|йте)',word)
+ if colloquial:return 'удела'+colloquial.group(1)
+ colloquial=re.fullmatch(r'выеба(я|ющ'+adj+r'|ем(?:а|о|ы|'+adj+r')?)',word)
+ if colloquial:return 'унижа'+colloquial.group(1)
+ colloquial=re.fullmatch(r'выеба(юсь|ешься|ется|емся|етесь|ются|йся|йтесь|ясь|ющ'+adj+r'ся)',word)
+ if colloquial:return 'выпендрива'+colloquial.group(1)
+ colloquial=re.fullmatch(r'выеба(вшись|вш'+adj+r'ся)',word)
+ if colloquial:return 'покрасова'+colloquial.group(1)
+ if word=='выебнемте':return 'давайте уделаем'
+ if word=='выебнемтесь':return 'давайте покрасуемся'
+ if word=='выеб':return 'уделал'
+ if word=='выебши':return 'уделав'
+ direct=re.fullmatch(r'выеб(ать|нуть|н?(?:у|ешь|ет|ем|ете|ут|и|ите)|а?л[аио]?|нул[аио]?|[а]?в(?:ши)?|нув(?:ши)?|(?:авш|нувш|ш)'+adj+r'|ан(?:а|о|ы|н'+adj+r')?|нут(?:а|о|ы|'+adj+r')?)',word)
+ if direct:
+  ending=direct.group(1)
+  future={'у':'аю','ешь':'аешь','ет':'ает','ем':'аем','ете':'аете','ут':'ают','и':'ай','ите':'айте'}
+  if ending.startswith('н') and ending[1:] in future:ending=ending[1:]
+  if ending in future:return 'удел'+future[ending]
+  if ending=='нуть':return 'уделать'
+  if ending.startswith('л'):ending='а'+ending
+  if ending.startswith('ш'):ending='ав'+ending
+  if ending.startswith('нул'):ending='ал'+ending[3:]
+  elif ending.startswith('нув'):ending='ав'+ending[3:]
+  elif ending.startswith('нут'):ending='ан'+('н'+ending[3:] if len(ending)>4 else ending[3:])
+  return 'удел'+ending
+ noun=re.fullmatch(r'выеб(?:он)?(а|у|ом|е|ы|ов|ам|ами|ах)?',word)
+ if noun:return 'выкрутас'+(noun.group(1) or '')
+ return None
+
+
 def _ordinary_verb_fallback(token,morph):
  """Recover meaning and regular verbal endings for frequent vulgar actions."""
  word=token.casefold().replace('ё','е')
- reflexive=re.fullmatch(r'выебнул(ся|ась|ось|ись)',word)
- if reflexive:return {'ся':'покрасовался','ась':'покрасовалась','ось':'покрасовалось','ись':'покрасовались'}[reflexive.group(1)]
- reflexive=re.fullmatch(r'(?:выебыва)(ться|юсь|ешься|ется|емся|етесь|ются|йся|йтесь|лся|лась|лось|лись)',word)
- if reflexive:return 'выпендрива'+reflexive.group(1)
+ vyeb=_vyeb_replacement(word,'')
+ if vyeb:return vyeb
  for stem,forms in (
      (r'отъ?еб',{'ись':'отстань','итесь':'отстаньте','аться':'отстать'}),
      (r'съ?еб',{'ался':'смылся','алась':'смылась','ались':'смылись','аться':'смыться','ись':'смойся'}),
@@ -867,6 +922,7 @@ _QUANTITY_EQUIVALENTS={
 
 def _discourse_contract(word,prefix,suffix,morph):
  """A contextual role, its allowed equivalents, and a conservative default."""
+ word=emphatic_profanity(word) or word
  before=_clause_words(prefix)
  after=re.findall(r'[а-яё]+',suffix.casefold())
  question=_question_replacement(word,suffix,morph,prefix)
@@ -880,6 +936,11 @@ def _discourse_contract(word,prefix,suffix,morph):
    return 'dismissal_semantic_class',{'прочь','лесом','вон','к черту','подальше'},'прочь'
   if not before and not after:
    return 'dismissal_semantic_class',{'прочь','к черту','вон','подальше'},'к чёрту'
+  if (not after and len(before)>=3 and before[-2:]==['мой','рот'] and
+      re.fullmatch(r'[её]+б+а+т+ь+',before[-3])):
+   return 'interjection_semantic_class',{'блин','чёрт','ё-моё'},'блин'
+  if re.search(r',\s*$',prefix) and re.match(r'^\s*,',suffix):
+   return 'interjection_semantic_class',{'блин','чёрт','ё-моё'},'блин'
   # With another imperative action the expletive is an intensifier:
   # «закрой ... дверь», «отправь этот файл ...». It adds no destination.
   imperative=any(any(p.tag.POS=='VERB' and p.tag.mood=='impr' for p in morph.parse(part))
@@ -925,9 +986,11 @@ def _contextual_fallback(source,token,start,morph):
  before=previous.group(1).casefold() if previous else ''
  after=following.group(1).casefold() if following else ''
  bare=not re.search(r'[а-яёa-z0-9]',prefix+suffix,re.I)
- word=token.casefold().replace('ё','е')
+ word=emphatic_profanity(token) or token.casefold().replace('ё','е')
  contract=_discourse_contract(word,prefix,suffix,morph)
  if contract:return contract[2]
+ vyeb=_vyeb_replacement(word,suffix)
+ if vyeb:return vyeb
  non_attack=_non_attack_verb_intent(word,suffix,morph)
  if non_attack:return _non_attack_fallback(non_attack,morph)
  if word in {'срать','насрать'}:

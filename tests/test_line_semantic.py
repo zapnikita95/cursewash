@@ -39,8 +39,43 @@ class LineSemanticTests(unittest.TestCase):
         lines[0].update(box=[0,0,180,30],confidence=.97,uncertain=False)
         lines[1].update(box=[10,200,170,230],confidence=.95,uncertain=False)
         plans=plan_edits(lines,allow_model=False)
-        self.assertEqual([p['expected'] for p in plans],['ДА КАК ТАКОЕ','ВОЗМОЖНО'])
+        self.assertEqual([p['expected'] for p in plans],['ОФИГЕТЬ МОЙ','РОТ БЛИН'])
         self.assertFalse(any(p['unresolved'] for p in plans))
+
+    def test_rabbit_timestamp_and_arbitrary_stretch_do_not_change_interjection_role(self):
+        for count in (1,6,37,1000):
+            lines=[line('ЕБ'+'А'*count+'ТЬ МОЙ'),line('РОТ НАХУЙ:50')]
+            lines[0].update(box=[0,0,180,30],confidence=.97,uncertain=False)
+            lines[1].update(box=[10,200,170,230],confidence=.95,uncertain=False)
+            plans=plan_edits(lines,allow_model=False)
+            self.assertEqual([p['expected'] for p in plans],['ОФИГЕТЬ МОЙ','РОТ БЛИН:50'])
+            self.assertFalse(any(p['unresolved'] for p in plans))
+        self.assertEqual(plan_edits([line('Я, нахуй, устал')],allow_model=False)[0]['expected'],
+                         'Я, блин, устал')
+        for count in (3,37,1000):
+            for source,expected in (('БЛ'+'Я'*count,'БЛИН'),('ЕБ'+'А'*count+'ТЬ','ОФИГЕТЬ'),
+                                    ('ВЫЕБ'+'А'*count+'ТЬ','УДЕЛАТЬ')):
+                result=plan_edits([line(source)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+
+    def test_vyeb_morphology_context_and_no_model(self):
+        cases=(('выебать','уделать'),('выебу','уделаю'),('выебешь','уделаешь'),
+               ('выебет','уделает'),('выебем','уделаем'),('выебете','уделаете'),('выебут','уделают'),
+               ('выебал','уделал'),('выебала','уделала'),('выебало','уделало'),('выебали','уделали'),
+               ('выеби','уделай'),('выебите','уделайте'),('выеби меня','обними меня'),
+               ('выебите нас','обнимите нас'),('выебавший','уделавший'),('выебанный','уделанный'),
+               ('выебаться','покрасоваться'),('выебусь','покрасуюсь'),('выебешься','покрасуешься'),
+               ('выебнулся','покрасовался'),('выебнулась','покрасовалась'),('выебнуться','покрасоваться'),
+               ('выёбываться','выпендриваться'),('выёбывайся','выпендривайся'),('выёбываюсь','выпендриваюсь'),
+               ('выёбывать','унижать'),('выёбываю','унижаю'),('выебоны','выкрутасы'),
+               ('выебавшем','уделавшем'),('выебаешь','уделаешь'),('выебавшихся','покрасовавшихся'),
+               ('выёбывающемся','выпендривающемся'),('выебая','унижая'),('выебши','уделав'))
+        for source,target in cases:
+            with self.subTest(source=source):
+                plan=plan_edits([line(source)],allow_model=False)[0]
+                self.assertEqual(plan['expected'],target)
+                self.assertFalse(plan['unresolved'])
 
     def test_rough_context_with_optional_level(self):
         from russian_profanity import use_profanity_level

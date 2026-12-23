@@ -65,7 +65,7 @@ _SAFE = re.compile(r'^(?:хлеб\w*|неб\w*|колеб\w*|тереб\w*|(?:у
 # Match roots within longer compounds, but do not match an arbitrary «еб» or
 # «хер» substring, which would censor many neutral Russian words.
 _RU = re.compile(
-    r'(?:хуй|ху[еяиюй]|пизд|пезд|пизж|пезж|бляд|блят|(?:у|вы|за|под|от|с)ъ?ебок|'
+    r'(?:^выеб[а-я]*$|хуй|ху[еяиюй]|пизд|пезд|пизж|пезж|бляд|блят|(?:у|вы|за|под|от|с)ъ?ебок|'
     r'еб(?:а+т|ал|ан|ар|аш|ав|ош|ос|обо|ешь|ет|ете|ем|ит|ил|ись|ист|ище|уч|ут|н(?:ешь|ет|ем|ете|ут|усь|итесь|ул|у)|к|л|у|и|ы|ен)|'
     r'долб[оа]еб|мудоеб|херо(?:грыз|плет|сос)|хрено(?:грыз|плет)|'
     r'херн[яеюи]|херов|херотень|мудак|мудач|мудил|мудозвон|гандон|гондон|манд[аыоуе]|шлюх|пидор|пидар|пидр|педик|педераст|пидераст|залуп|'
@@ -103,7 +103,31 @@ def _safe_token(token: str) -> bool:
 
 
 _QUESTION_FORMS = re.compile(r'^хул{1,2}[ие]$|^хуль$|^хуля$')
-_ELONGATED_BLYA = re.compile(r'^б+л+я+(?:ть|дь)?$')
+_ELONGATED_BLYA = re.compile(r'^б+л+я+(?:т+ь+|д+ь+)?$')
+_EMPHATIC_ROOTS = (
+    ('ебать', re.compile(r'е+б+а+т+ь+')),
+    ('бля', re.compile(r'б+л+я+')),
+    ('блять', re.compile(r'б+л+я+т+ь+')),
+    ('блядь', re.compile(r'б+л+я+д+ь+')),
+    ('пиздец', re.compile(r'п+и+з+д+е+ц+')),
+    ('нахуя', re.compile(r'н+а+х+у+я+')),
+    ('похуй', re.compile(r'п+о+х+у+и+')),
+    ('выебать', re.compile(r'в+ы+е+б+а+т+ь+')),
+    ('выебу', re.compile(r'в+ы+е+б+у+')),
+)
+
+
+def emphatic_profanity(token: str) -> str | None:
+    """Reduce only a complete known obscene expression with repeated letters.
+
+    The source token and its geometry remain untouched. Repetition length is
+    unrestricted, including several independently repeated characters.
+    """
+    value=normalize_token(token)
+    if not re.search(r'(.)\1',value):return None
+    for canonical,pattern in _EMPHATIC_ROOTS:
+        if pattern.fullmatch(value):return canonical
+    return None
 _HULYA_SUBJECTS = {'я','мы','ты','вы','он','она','оно','они'}
 _HULA_PREPOSITIONS = {'о','об','обо','к','ко','по','при','в','во'}
 
@@ -148,7 +172,7 @@ def is_profanity(text: str) -> bool:
             continue
         if _level.get() == 'extended' and _ROUGH.fullmatch(token):
             return True
-        if _QUESTION_FORMS.fullmatch(token) or _SHORT_YOB.fullmatch(token) or is_elongated_blya(token):
+        if _QUESTION_FORMS.fullmatch(token) or _SHORT_YOB.fullmatch(token) or emphatic_profanity(token) or is_elongated_blya(token):
             return True
         if any(pattern.fullmatch(token) for pattern,_ in _VULGAR_COMPOUNDS):
             return True
@@ -178,7 +202,7 @@ def profanity_spans(text: str):
         token=match.group()
         normalized=normalize_token(token)
         if not is_profanity(token): continue
-        if is_elongated_blya(token):
+        if emphatic_profanity(token) or is_elongated_blya(token):
             spans.append((match.start(),match.end()));continue
         # Track normalization expansion and combining marks back to source offsets.
         mapped=[]
