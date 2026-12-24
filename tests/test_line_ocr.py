@@ -97,7 +97,7 @@ class LineOCRTest(unittest.TestCase):
 
     def test_stretched_interjection_and_fused_pronouns_keep_all_source_offsets(self):
         from line_semantic import plan_edits
-        for original,expected in (('БЛЯЯЯ БРАТАН','БЛИН БРАТАН'),
+        for original,expected in (('БЛЯЯЯ БРАТАН','БЛИИИН БРАТАН'),
                                   ('ВЫАХУЕЕТЕ','ВЫ ОФИГЕЕТЕ'),
                                   ('ТЫОХУЕЕШЬ','ТЫ ОФИГЕЕШЬ')):
             with self.subTest(original=original):

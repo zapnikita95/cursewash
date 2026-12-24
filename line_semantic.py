@@ -21,10 +21,6 @@ from russian_profanity import emphatic_profanity, profanity_spans
 # These are standalone speech acts, not literal actions.  Their meaning spans
 # the complete utterance, so retaining the surrounding words would be wrong.
 _EXCLAMATIONS = (
-    (re.compile(r'\s*[её]ба+ть\s+мой\s+рот\s+наху[йи]\s*[!?….,]*\s*', re.I),
-     'Офигеть мой рот, блин'),
-    (re.compile(r'\s*[её]ба+ть\s+мой\s+рот\s*[!?….,]*\s*', re.I),
-     'Ничего себе'),
     (re.compile(r'\s*в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]бать\s*[!?….,]*\s*', re.I),
      'Да что ж такое'),
     (re.compile(r'\s*[её]бать\s+копать\s*[!?….,]*\s*', re.I), 'Вот это да'),
@@ -64,10 +60,12 @@ _EMBEDDED_IDIOMS=(
 
 _CROSS_MOUTH_LEFT=re.compile(r'(?<!\w)в\s+рот(?:\s+(?:его|её|ее|их|тебя|меня))?\s*$',re.I)
 _CROSS_MOUTH_RIGHT=re.compile(r'^\s*[её]б(?:ать|ись)(?!\w)(?=[!?….,\s]*$)',re.I)
-_CROSS_SURPRISE_LEFT=re.compile(r'^\s*(?P<verb>[её]+б+а+т+ь+)\s+мой\s*$',re.I)
-# A fragment of a screen timestamp may be appended to the second OCR row.
-# It is not part of the speech act and must remain outside the semantic edit.
-_CROSS_SURPRISE_RIGHT=re.compile(r'^\s*рот\s+(?P<particle>наху[йи])(?:[!?….,\s]*)(?::\d{2})?\s*$',re.I)
+_SURPRISE_IDIOM=re.compile(
+    r'(?<!\w)(?P<verb>[её]+б+а+т+ь+)\s+мой\s+(?:рот|ху[йи])'
+    r'(?:\s*[,—–]?\s*(?P<particle>н+а+х+у+[йи]+))?(?!\w)',re.I)
+_VOWEL_RUN=re.compile(r'([аеёиоуыэюя])\1+',re.I)
+_VOWEL=re.compile(r'[аеёиоуыэюя]',re.I)
+_MAX_RENDERED_VOWELS=8
 _CONTACT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s+об\s+хуй(?!\w)',re.I)
 _CONTACT_LEFT=re.compile(r'(?<!\w)(?P<first>хуй|хуем|хуём)\s*$',re.I)
 _CONTACT_RIGHT=re.compile(r'^\s*об\s+(?P<contact>хуй)(?!\w)',re.I)
@@ -116,6 +114,40 @@ def _span_words(line,start,end):
     return words
 
 
+def _stretch_replacement(replacement,source):
+    """Restore emphasis after a replacement has passed lexical validation."""
+    repeats=max((len(run[0]) for run in _VOWEL_RUN.finditer(source)),default=1)
+    if repeats<2 or (repeats==2 and not emphatic_profanity(source)):
+        return replacement
+    first=re.search(r'[а-яё]+',replacement,re.I)
+    vowels=list(_VOWEL.finditer(first[0])) if first else []
+    if not vowels:return replacement
+    vowel=vowels[-1]
+    i=first.start()+vowel.start()
+    return replacement[:i]+replacement[i]*min(repeats,_MAX_RENDERED_VOWELS)+replacement[i+1:]
+
+
+def _mark_surprise(specs):
+    selected=[_span_words(row,start,end) for row,start,end,_ in specs]
+    if any(not words or words[0]['start']!=start or words[-1]['end']!=end
+           for words,(_,start,end,_) in zip(selected,specs)):
+        return False
+    if not any(w.get('profane') for words in selected for w in words):
+        return False
+    basis='contextual_cross_line_exclamation' if len(specs)>1 else 'contextual_idiom'
+    for words,(_,start,end,replacement) in zip(selected,specs):
+        for word in words:
+            word['profane']=True
+            word['obscene_phrase']={'start':start,'end':end,'replacement':replacement,'basis':basis}
+    return True
+
+
+def _surprise_parts(match):
+    tail=match.group('particle')
+    lead=max((_stretch_replacement('ну',form) for form in (match.group('verb'),tail or '')),key=len)
+    return lead,'ничего себе, блин' if tail else 'ничего себе'
+
+
 def mark_cross_line_idioms(lines):
     """Mark coordinated intervals in adjacent, reliably read caption rows.
 
@@ -123,22 +155,31 @@ def mark_cross_line_idioms(lines):
     same speech act is not left committed while only the vulgar verb changes.
     An existing obscene-phrase span wins; unrelated rows are never joined.
     """
+    for row in lines:
+        text=row['text']
+        for match in _SURPRISE_IDIOM.finditer(text):
+            before=text[:match.start()].rstrip(' \t«"')
+            after=text[match.end():].lstrip()
+            # Only a self-contained exclamation may consume the body-part noun.
+            if before and before[-1] not in ',.!?…:;—–':continue
+            if after and after[0] not in ',.!?…:;—–»"':continue
+            lead,reaction=_surprise_parts(match)
+            _mark_surprise(((row,match.start(),match.end(),lead+' '+reaction),))
     for left,right in zip(lines,lines[1:]):
         # A top/bottom meme caption may deliberately surround the subject.
         # Join only the complete, distinctive exclamation on two verified rows.
-        surprise_left=_CROSS_SURPRISE_LEFT.fullmatch(left['text'])
-        surprise_right=_CROSS_SURPRISE_RIGHT.fullmatch(right['text'])
-        if (surprise_left and surprise_right
-                and all(not row.get('uncertain') and row.get('confidence',0)>=.78 for row in (left,right))):
-            specs=((left,surprise_left.start('verb'),surprise_left.end('verb'),'офигеть'),
-                   (right,surprise_right.start('particle'),surprise_right.end('particle'),'блин'))
-            selected=[_span_words(row,start,end) for row,start,end,_ in specs]
-            if all(selected) and all(any(word.get('profane') for word in words) for words in selected):
-                for (_,start,end,replacement),words in zip(specs,selected):
-                    for word in words:
-                        word['profane']=True
-                        word['obscene_phrase']={'start':start,'end':end,'replacement':replacement,'basis':'contextual_cross_line_exclamation'}
-            continue
+        if all(not row.get('uncertain') and row.get('confidence',0)>=.78 for row in (left,right)):
+            left_text,right_text=left['text'],right['text']
+            joined=left_text+' '+right_text
+            match=_SURPRISE_IDIOM.search(joined)
+            if (match and match.start()<len(left_text)<match.end()-1 and not joined[:match.start()].strip()
+                    and re.fullmatch(r'[!?….,\s]*(?::\d{2})?\s*',joined[match.end():])):
+                lead,reaction=_surprise_parts(match)
+                # Exclude an OCR timestamp fragment and preserve any punctuation
+                # to the right of the exclamation in its original row.
+                specs=((left,match.start(),len(left_text.rstrip()),lead),
+                       (right,len(right_text)-len(right_text.lstrip()),match.end()-len(left_text)-1,reaction))
+                if _mark_surprise(specs):continue
         degree=bool(_DEGREE_LEFT.search(left['text']) and _DEGREE_RIGHT.match(right['text']))
         if not _adjacent_rows(left,right,degree=degree):continue
         first=_CROSS_MOUTH_LEFT.search(left['text'])
@@ -406,7 +447,8 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
                         choice=dict(choice,replacement=varied)
                         lemma=next((f.normal_form for f in morph.parse(varied) if f.tag.POS=='NOUN'),lemma)
             used_nouns[lemma]=token
-        replacement = _case_like(choice['replacement'], str(target['word'].get('text', '')))
+        source=str(target['word'].get('text',''))
+        replacement = _case_like(_stretch_replacement(choice['replacement'],source),source)
         output[i]['edits'].append({'start': target['start'], 'end': target['end'],
                                   'replacement': replacement, 'basis': choice['basis'],
                                   'targets': [target['word']]})

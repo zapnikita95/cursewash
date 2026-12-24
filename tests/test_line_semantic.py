@@ -39,7 +39,7 @@ class LineSemanticTests(unittest.TestCase):
         lines[0].update(box=[0,0,180,30],confidence=.97,uncertain=False)
         lines[1].update(box=[10,200,170,230],confidence=.95,uncertain=False)
         plans=plan_edits(lines,allow_model=False)
-        self.assertEqual([p['expected'] for p in plans],['ОФИГЕТЬ МОЙ','РОТ БЛИН'])
+        self.assertEqual([p['expected'] for p in plans],['Н'+'У'*6,'НИЧЕГО СЕБЕ, БЛИН'])
         self.assertFalse(any(p['unresolved'] for p in plans))
 
     def test_rabbit_timestamp_and_arbitrary_stretch_do_not_change_interjection_role(self):
@@ -48,16 +48,40 @@ class LineSemanticTests(unittest.TestCase):
             lines[0].update(box=[0,0,180,30],confidence=.97,uncertain=False)
             lines[1].update(box=[10,200,170,230],confidence=.95,uncertain=False)
             plans=plan_edits(lines,allow_model=False)
-            self.assertEqual([p['expected'] for p in plans],['ОФИГЕТЬ МОЙ','РОТ БЛИН:50'])
+            self.assertEqual([p['expected'] for p in plans],['Н'+'У'*min(count,8),'НИЧЕГО СЕБЕ, БЛИН:50'])
+            self.assertEqual([[w['text'] for w in p['edits'][0]['targets']] for p in plans],
+                             [['ЕБ'+'А'*count+'ТЬ','МОЙ'],['РОТ','НАХУЙ']])
             self.assertFalse(any(p['unresolved'] for p in plans))
         self.assertEqual(plan_edits([line('Я, нахуй, устал')],allow_model=False)[0]['expected'],
                          'Я, блин, устал')
         for count in (3,37,1000):
-            for source,expected in (('БЛ'+'Я'*count,'БЛИН'),('ЕБ'+'А'*count+'ТЬ','ОФИГЕТЬ'),
-                                    ('ВЫЕБ'+'А'*count+'ТЬ','УДЕЛАТЬ')):
+            for source,expected in (('БЛ'+'Я'*count,'БЛ'+'И'*min(count,8)+'Н'),
+                                    ('ЕБ'+'А'*count+'ТЬ','ОФИГ'+'Е'*min(count,8)+'ТЬ'),
+                                    ('ВЫЕБ'+'А'*count+'ТЬ','УДЕЛ'+'А'*min(count,8)+'ТЬ')):
                 result=plan_edits([line(source)],allow_model=False)[0]
                 self.assertEqual(result['expected'],expected)
                 self.assertFalse(result['unresolved'])
+
+    def test_surprise_idiom_consumes_body_part_and_keeps_context(self):
+        for source,expected in (
+            ('Ебать мой рот!', 'Ну ничего себе!'),
+            ('Ебааать мой хуй, вот это поворот!', 'Нууу ничего себе, вот это поворот!'),
+            ('Ебаааать мой рот, нахуй!', 'Нуууу ничего себе, блин!'),
+            ('Ебать мой хуй нахуууй!', 'Нууу ничего себе, блин!'),
+        ):
+            with self.subTest(source=source):
+                result=plan_edits([line(source)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertEqual(len(result['edits']),1)
+                self.assertIn('мой',[w['text'] for w in result['edits'][0]['targets']])
+                self.assertFalse(result['unresolved'])
+        rows=[line('ЕБАТЬ'),line('МОЙ ХУЙ!')]
+        for row in rows:row['confidence']=.95
+        self.assertEqual([p['expected'] for p in plan_edits(rows,allow_model=False)],
+                         ['НУ','НИЧЕГО СЕБЕ!'])
+        ordinary='Открой мой рот.'
+        self.assertEqual(plan_edits([line(ordinary)],allow_model=False)[0]['expected'],ordinary)
+        self.assertEqual(plan_edits([line('Все охуеют')],allow_model=False)[0]['expected'],'Все офигеют')
 
     def test_vyeb_morphology_context_and_no_model(self):
         cases=(('выебать','уделать'),('выебу','уделаю'),('выебешь','уделаешь'),
