@@ -115,6 +115,7 @@ $env:CURSEWASH_MODEL_PATH = "C:\models\model.gguf"
 .\.venv\Scripts\python.exe cursewash_cli.py image input.webp output.webp --mode blur
 .\.venv\Scripts\python.exe cursewash_cli.py image input.png output.png --level extended
 .\.venv\Scripts\python.exe cursewash_cli.py audio input.mp4 output.mp4
+.\.venv\Scripts\python.exe cursewash_cli.py video input.mp4 output.mp4 --mode rewrite
 ~~~~
 
 Для аудиофайлов используйте расширение результата .mp3. Для видео со звуком поддерживается MP4. Код возврата 2 в режиме замены означает, что часть обнаруженных слов пришлось размыть; обработанный файл при этом сохраняется.

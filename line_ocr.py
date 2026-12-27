@@ -1666,6 +1666,94 @@ def _warm_caption_recheck(line, source):
     return resolved
 
 
+def _display_polygon(source,box,default):
+    import cv2,numpy as np
+    l,t,r,b=box;height=b-t
+    grey=np.asarray(source.convert('L'))[t:b,l:r]
+    edge=np.abs(cv2.Sobel(grey,cv2.CV_32F,1,0,ksize=3))
+    rows=edge.mean(axis=1)
+    active=np.flatnonzero(rows>max(float(rows.max())*.24,5.))
+    if len(active) and active[-1]-active[0]>=height*.35:
+        top=max(t,t+int(active[0])-2);bottom=min(b,t+int(active[-1])+3)
+        columns=edge[top-t:bottom-t].mean(axis=0)
+        xs=np.flatnonzero(columns>max(float(columns.max())*.18,5.))
+        if len(xs):
+            left=max(l,l+int(xs[0])-2);right=min(r,l+int(xs[-1])+3)
+            return [[left,top],[right,top],[right,bottom],[left,bottom]]
+    return default
+
+
+def _condensed_recheck_lines(lines, source):
+    """Re-read very narrow display lettering at a more natural aspect ratio."""
+    from PIL import Image
+    result=[]
+    for line in lines:
+        l,t,r,b=line['box'];height=b-t
+        letters=sum(c.isalpha() for c in line['text'])
+        if (height<45 or letters<5 or (r-l)/(height*letters)>.40
+                or any(w['profane'] for w in line['words'])):
+            result.append(line);continue
+        pad=max(2,round(height*.025))
+        crop=source.crop((max(0,l-pad),max(0,t-pad),min(source.width,r+pad),min(source.height,b+pad)))
+        crop=crop.resize((round(crop.width*2.2),crop.height),Image.Resampling.LANCZOS)
+        try:
+            reads=[recognize_crop(crop,language=lang) for lang in ('cyrillic','eslav')]
+        except LineOCRError:
+            result.append(line);continue
+        a,btext=(text.strip() for text,_ in reads)
+        if (min(score for _,score in reads)<.85 or _key(a)!=_key(btext)
+                or not any(is_profanity(normalize_profanity(w)) for w in a.split())):
+            result.append(line);continue
+        # Detector boxes around condensed lettering can include a large
+        # vertical margin. Locate the band containing the vertical strokes.
+        polygon=_display_polygon(source,line['box'],line['polygon'])
+        confidence=min(score for _,score in reads)
+        repaired=_make_line(a,polygon,confidence,[(a,confidence,polygon)],
+                            source.width,source.height,1.,1.,'condensed_consensus')
+        if repaired:
+            repaired['uncertain']=True
+            repaired['contextual_correction']='condensed_consensus'
+            result.append(repaired)
+        else:result.append(line)
+    return result
+
+
+def _recover_condensed_display(lines,source):
+    """Recover tall display text fragmented by the normal detector."""
+    import numpy as np
+    import cv2
+    from PIL import Image
+    if any(w['profane'] for l in lines for w in l['words']):return lines
+    gray=np.asarray(source.convert('L'));h,w=gray.shape
+    if min(h,w)<80:return lines
+    edge=cv2.Canny(gray,70,150)
+    length=max(12,round(h*.10))
+    vertical=cv2.morphologyEx(edge,cv2.MORPH_OPEN,cv2.getStructuringElement(cv2.MORPH_RECT,(1,length)))
+    _,_,stats,_=cv2.connectedComponentsWithStats(vertical)
+    strokes=[(int(x),int(y),int(a),int(b)) for x,y,a,b,_ in stats[1:] if b>=length and a<w*.12]
+    if not any(sum(y<=row<y+b for _,y,_,b in strokes)>=6 for row in range(0,h,max(1,length//3))):return lines
+    stretched=source.resize((source.width*2,source.height),Image.Resampling.LANCZOS)
+    reads=[]
+    try:
+        for lang in ('cyrillic','eslav'):
+            bgr=np.ascontiguousarray(np.asarray(stretched)[:,:,::-1])
+            raw=_engine(lang)(bgr,use_det=True,use_cls=False,use_rec=True,
+                             return_word_box=True,return_single_char_box=True)
+            reads.append(_read_result(raw,source.width,source.height,2.,1.,lang))
+    except (LineOCRError,RuntimeError,ValueError):return lines
+    recovered=[]
+    for a in reads[0]:
+        if a['confidence']<.8 or not any(w['profane'] for w in a['words']):continue
+        if not any(b['confidence']>=.8 and _key(a['text'])==_key(b['text']) and
+                   _overlap(a['box'],b['box'])>=.6 for b in reads[1]):continue
+        polygon=_display_polygon(source,a['box'],a['polygon'])
+        row=_make_line(a['text'],polygon,a['confidence'],[(a['text'],a['confidence'],polygon)],
+                       source.width,source.height,1.,1.,'condensed_consensus')
+        if row:row['uncertain']=True;recovered.append(row)
+    if not recovered:return lines
+    return [l for l in lines if not any(_overlap(l['box'],r['box'])>=.6 for r in recovered)]+recovered
+
+
 def recognize_lines(image) -> list[dict]:
     """Read text and character boxes from a Pillow image, without network I/O.
 
@@ -1686,7 +1774,7 @@ def recognize_lines(image) -> list[dict]:
             for line in primary:
                 line['uncertain'] = line['confidence'] < .72 or not line['geometry_complete']
             if not _needs_retry(primary):
-                return _color_recheck_lines(_merge_easy(_dedupe(primary),source),source)
+                return _recover_condensed_display(_condensed_recheck_lines(_color_recheck_lines(_merge_easy(_dedupe(primary),source),source),source),source)
             try:
                 # Upscale small stickers in a second detection pass when no
                 # text was found, while keeping all coordinates source-relative.
@@ -1695,7 +1783,7 @@ def recognize_lines(image) -> list[dict]:
             except LineOCRUnavailable:
                 # The primary recognizer is still usable in portable installs
                 # where only the mandatory detector and Cyrillic weights exist.
-                return _color_recheck_lines(_merge_easy(_dedupe(primary),source),source)
+                return _recover_condensed_display(_condensed_recheck_lines(_color_recheck_lines(_merge_easy(_dedupe(primary),source),source),source),source)
             for line in alternate:
                 line['uncertain'] = line['confidence'] < .72 or not line['geometry_complete']
             merged = _merge_recognizers(primary, alternate)
@@ -1716,7 +1804,7 @@ def recognize_lines(image) -> list[dict]:
                     merged = _merge_recognizers(merged,scaled)
                 except LineOCRUnavailable:
                     pass
-            return _color_recheck_lines(_merge_easy(merged,source),source)
+            return _recover_condensed_display(_condensed_recheck_lines(_color_recheck_lines(_merge_easy(merged,source),source),source),source)
         except LineOCRError:
             raise
         except Exception as exc:

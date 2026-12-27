@@ -48,6 +48,13 @@ def _cache_miss(proposal_cache,key):
 
 
 _EMBEDDED_IDIOMS=(
+    # In this construction the second word intensifies exhaustion.
+    (re.compile(r'(?<!\w)за[её]банн?ая\s+нахуй(?!\w)',re.I),'очень уставшая'),
+    (re.compile(r'(?<!\w)за[её]банн?ый\s+нахуй(?!\w)',re.I),'очень уставший'),
+    (re.compile(r'(?<!\w)за[её]банн?ые\s+нахуй(?!\w)',re.I),'очень уставшие'),
+    (re.compile(r'(?<!\w)да\s+по[её]бать\s+мне(?!\w)',re.I),'да мне всё равно'),
+    (re.compile(r'(?<!\w)мне\s+по[её]бать(?!\w)',re.I),'мне всё равно'),
+    (re.compile(r'(?<!\w)ху[её]во(?!\w)',re.I),'плохо'),
     (re.compile(r'(?<!\w)нах(?:уй|уи|уя|ер|рен)\s+(?:надо|нужно)(?=\s*[!?….,;]*\s*$)',re.I),'зачем это нужно'),
     (re.compile(r'(?<!\w)я\s+ху[йи]\s+знает(?!\w)',re.I),'я не знаю'),
     (re.compile(r'(?<!\w)ху[йи]\s+знает(?!\w)',re.I),'кто знает'),
@@ -292,6 +299,12 @@ def _known_contextual(local, full, target, local_start, full_start):
         approved = trusted_replacement(context, target)
         if approved and _clean_choice(target, approved['replacement']):
             return approved
+    # Common expanded-level insults have a regular animate-noun paradigm.
+    # Keep their case and number without invoking the language model.
+    insult=re.fullmatch(r'дебил(ами|ам|ах|ов|ом|а|у|е|ы)?',target,re.I)
+    if insult:
+        replacement='болван'+(insult.group(1) or '')
+        return {'replacement':_case_like(replacement,target),'basis':'contextual_fallback'}
     if re.fullmatch(r'\s*блядь[!?….,]*\s*',local,re.I):
         return {'replacement':_case_like('блин',target),'basis':'interjection'}
     if re.fullmatch(r'\s*пизда[!?….,]*\s*',local,re.I):

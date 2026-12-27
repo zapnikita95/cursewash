@@ -7,7 +7,7 @@ import hashlib, hmac, json, math, os, re, secrets, sys, tempfile, threading, tim
 import telebot, win32crypt
 from telebot import types
 from image_censor import censor_image
-from cursebeep import censor_audio, MODEL
+from audio_censor import censor_audio, MODEL
 from russian_profanity import profanity_level, use_profanity_level
 
 ROOT = Path(__file__).resolve().parent
@@ -15,7 +15,7 @@ STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 41
+PACK_PROCESSING_VERSION = 43
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')
@@ -547,7 +547,7 @@ def main(resume_pack=None, *, dispatcher=None):
         current = 'замена слов' if selected == 'rewrite' else 'размытие'
         return ('Как убирать мат на картинках и стикерах?\n\nСейчас: ' + current + '.\n'
                 'Если заменить слово не получится, я его размою. '
-                'В видео надписи размываются.')
+                'В видео действует тот же режим.')
 
     def censor_static(source, out, cloud_vision, user_id, mode=None, progress=None):
         selected = mode if mode in ('rewrite', 'blur') else censor_mode(user_id)
@@ -820,10 +820,12 @@ def main(resume_pack=None, *, dispatcher=None):
                     progress.update(label + ': ' + progress_bar(done, total))
                 else:
                     progress.update(label + '…')
-            with_text = suffix == '.mp4' and bool(preferences.get('video_text_enabled'))
+            with_text = suffix == '.mp4' and bool(preferences.get('video_text_enabled', True))
             if with_text:
-                from video_text import censor_video_text
+                from video_text import censor_video_combined
+                import threading
                 frame_started = time.monotonic()
+                video_done = threading.Event()
                 progress.set_estimate(None)
                 progress.update('Обрабатываю надписи на видео. Оцениваю время…', force=True)
                 def on_frames(done, total):
@@ -835,14 +837,20 @@ def main(resume_pack=None, *, dispatcher=None):
                         progress.update('Обрабатываю надписи на видео. Оцениваю время…')
                 staged=Path(td)/'frames_censored.mp4'
                 trace=new_rewrite_trace('video')
-                video_report=censor_video_text(source,staged,progress=on_frames)
+                def on_parallel_audio(stage,done,total):
+                    if video_done.is_set():on_audio(stage,done,total)
+                def on_parallel_video(done,total):
+                    on_frames(done,total)
+                    if done==total:
+                        video_done.set()
+                        progress.set_estimate(None)
+                        progress.update('Завершаю обработку звука…')
+                video_report=censor_video_combined(source,out,model=model,video_progress=on_parallel_video,
+                    audio_progress=on_parallel_audio,rewrite=preferences.get('censor_mode','rewrite')!='blur')
                 trace({'stage':'video_text','outcome':'complete','elapsed_s':round(time.monotonic()-frame_started,3),
                        'frames':video_report.get('frames'),'fps':video_report.get('fps'),
                        'ocr_frames':video_report.get('ocr_frames',{})})
-                progress.update('Обрабатываю звук…')
-                audio_started=time.monotonic()
-                censor_audio(staged, out, model=model, progress=on_audio)
-                trace({'stage':'video_audio','outcome':'complete','elapsed_s':round(time.monotonic()-audio_started,3)})
+                trace({'stage':'video_audio','outcome':'complete','processed':video_report.get('audio_processed')})
             else:
                 progress.update('Обрабатываю звук…')
                 censor_audio(source, out, model=model, progress=on_audio)
@@ -1297,7 +1305,7 @@ def main(resume_pack=None, *, dispatcher=None):
             with state_lock:
                 state=load_state()
                 preferences=settings(state,msg.from_user.id)
-                preferences['video_text_enabled'] = not bool(preferences.get('video_text_enabled'))
+                preferences['video_text_enabled'] = not bool(preferences.get('video_text_enabled',True))
                 save_state(state)
             status='включена' if preferences['video_text_enabled'] else 'выключена'
             bot.reply_to(msg, 'Обработка надписей '+status+'. Проверка видео может занять больше времени.')

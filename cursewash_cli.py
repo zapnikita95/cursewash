@@ -15,6 +15,11 @@ def main():
     audio.add_argument('source', type=Path)
     audio.add_argument('destination', type=Path)
     audio.add_argument('--level', choices=('standard', 'extended'), default='standard')
+    video = sub.add_parser('video', help='Censor speech and captions in an MP4 video')
+    video.add_argument('source', type=Path)
+    video.add_argument('destination', type=Path)
+    video.add_argument('--mode', choices=('rewrite', 'blur'), default='rewrite')
+    video.add_argument('--level', choices=('standard', 'extended'), default='standard')
     args = parser.parse_args()
     from russian_profanity import use_profanity_level
     with use_profanity_level(args.level):
@@ -37,6 +42,10 @@ def process(args, parser):
             from image_censor import censor_image
             report = censor_image(args.source, args.destination, line_aware=True)
             print(f"Detected regions: {len(report.get('censored', []))}")
+    elif args.kind == 'video':
+        from video_text import censor_video_combined
+        report = censor_video_combined(args.source, args.destination, rewrite=args.mode == 'rewrite')
+        print(f"Processed frames: {report['frames']}; speech intervals: {report['audio_intervals']}")
     else:
         from audio_censor import censor_audio
         intervals, _ = censor_audio(args.source, args.destination)

@@ -17,6 +17,20 @@ def line(text, aliases=None):
 
 
 class LineSemanticTests(unittest.TestCase):
+    def test_exhaustion_indifference_and_adverb(self):
+        for original,expected in (
+            ('Дебил,','Болван,'),
+            ('Дебилы','Болваны'),
+            ('ЗАЕБАНАЯ НАХУЙ','ОЧЕНЬ УСТАВШАЯ'),
+            ('Мне поебать','Мне всё равно'),
+            ('Да поебать мне','Да мне всё равно'),
+            ('Как же мне хуёво','Как же мне плохо'),
+        ):
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'].casefold(),expected.casefold())
+                self.assertFalse(result['unresolved'])
+
     def test_dismissal_question_and_state_variations(self):
         cases=(
             ('ИДИ ТЫ НАХУЙ','ИДИ ТЫ ПРОЧЬ'),

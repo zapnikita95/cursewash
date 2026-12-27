@@ -953,7 +953,7 @@ def assess_line_difficulty(line, neighbours, plane, style, plan):
                         'inclination':round(inclination,3),'parallel_slanted_rows':related}}
 
 def process_line_image(source,destination,*,progress=None,proposal_cache=None,diagnostic=None,
-                       cloud_vision=False,cloud_allowed=None,replace_words=True,style_cache=None):
+                       cloud_vision=False,cloud_allowed=None,replace_words=True,style_cache=None,allow_model=True):
     """Return a normal image report, or None to request the existing fallback.
 
     All detected words on a line are committed as one unit. An incomplete
@@ -1043,7 +1043,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
         _save(current,destination)
         return report
     if progress:progress()
-    plans=plan_edits(lines,proposal_cache=proposal_cache,diagnostic=emit)
+    plans=plan_edits(lines,proposal_cache=proposal_cache,diagnostic=emit,allow_model=allow_model)
     current=original.copy()
     previous_styles=[]
     # Unchanged neighbouring captions provide valuable font/style evidence,
