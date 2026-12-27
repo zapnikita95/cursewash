@@ -83,7 +83,7 @@ _NOUN_FAMILIES=(
  ('(?:херо|хрено)плет','поэт','поэт',('болтун','врун','лжец','лгун','брехун','пустослов'),'liar'),
  ('хуеплет','поэт','поэт',('болтун','врун','лжец'),'liar'),
  ('п[ие]здун','болтун','болтун',('врун','болтун','лгун'),'liar'),
- ('наебщик','сапожник','сапожник',('обманщик','мошенник'),'liar'),
+ ('наебщик','сапожник','сапожник',('мошенник','обманщик'),'liar'),
  ('наебщиц','работница','работниц',('обманщица','мошенница'),'liar'),
  ('(?:про|разъ)ебщик','сапожник','сапожник',('растяпа','разгильдяй'),'clumsiness'),
  ('объебщик','сапожник','сапожник',('обманщик','мошенник'),'liar'),
@@ -741,7 +741,12 @@ def _reflexive_action(token,prefix,suffix,morph):
  elif stem=='на' and reflexive:lemma='ошибаться' if habitual else 'ошибиться'
  elif stem=='на' and not reflexive:lemma='обманывать' if habitual else 'обмануть'
  elif stem=='про' and reflexive:lemma='оплошать'
- elif stem=='про' and not reflexive:lemma='терять' if habitual else 'потерять'
+ elif stem=='про' and not reflexive:
+  objects={p.normal_form for w in re.findall(r'[а-яё]+',suffix.casefold())[:3] for p in morph.parse(w) if p.tag.POS=='NOUN' and p.tag.case=='accs'}
+  if objects&{'поезд','автобус','рейс','электричка','урок','лекция','занятие','встреча','экзамен','концерт'}:
+   lemma='пропускать' if habitual else 'пропустить'
+  elif objects&{'шанс','возможность','момент'}:lemma='упускать' if habitual else 'упустить'
+  else:lemma='терять' if habitual else 'потерять'
  elif stem=='за' and reflexive:lemma='уставать' if habitual else 'устать'
  elif stem in ('раз','разъ') and reflexive:lemma='разбиваться' if habitual else 'разбиться'
  elif stem in ('с','съ'):lemma='смываться' if habitual else 'смыться'
@@ -1296,6 +1301,7 @@ def _contextual_fallback(source,token,start,morph):
  if word=='похуе':return 'пофиге' if before else 'пофиг'
  if word=='ахуе' and before=='в':return 'шоке'
  if word=='разъебанность':return 'разбитость'
+ if word=='хуевина' and re.search(r'\b(?:лежит|лежала|стоит|стояла|висит|упала|валяется)\b',suffix,re.I):return 'штука'
  if word=='хуйня' or word=='херня' or word=='хуевина':return 'ерунда'
  if word=='лять' and (not before or prefix.endswith(',')):return 'блин'
  if re.fullmatch(r'ебанул(?:ся|ась|ось|ись)',word):
