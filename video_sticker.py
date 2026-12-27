@@ -370,7 +370,7 @@ def _caption_features(pixels):
     return pixels,edges,expanded
 
 
-def _same_caption(reference,candidate):
+def _same_caption_pixels(reference,candidate):
     """Strict same-position visual evidence, not a match by text alone."""
     import numpy as np
     original,edges,expanded=reference
@@ -401,6 +401,59 @@ def _same_caption(reference,candidate):
         if (np.count_nonzero(before&new_dilated[:,part])/max(1,before.sum())<.65
                 or np.count_nonzero(after&old_dilated[:,part])/max(1,after.sum())<.65):return False
     return True
+
+
+def _same_bright_caption(reference,candidate):
+    """Match stationary, bright glyphs even when the scene behind them moves."""
+    import cv2
+    import numpy as np
+    from video_text import _caption_ink
+    a,b=reference[0],candidate[0]
+    if a.shape!=b.shape or min(int(a[:,:,3].min()),int(b[:,:,3].min()))<245:return False
+    # The bright-ink extractor is intended for light lettering on a dark
+    # scene. On a light card it can otherwise select the background itself.
+    for pixels in (a,b):
+        border=np.concatenate((pixels[0,:,:3],pixels[-1,:,:3],pixels[:,0,:3],pixels[:,-1,:3]))
+        if float(np.median(cv2.cvtColor(border.reshape(-1,1,3),cv2.COLOR_RGB2GRAY)))>150:return False
+    old=_caption_ink(a[:,:,:3]);new=_caption_ink(b[:,:,:3])
+    if min(int(old.sum()),int(new.sum()))<30:return False
+    kernel=np.ones((3,3),np.uint8)
+    od=cv2.dilate(old,kernel);nd=cv2.dilate(new,kernel)
+    for x,y,xd,yd in zip(*(np.array_split(z,8,axis=1) for z in (old,new,od,nd))):
+        nx,ny=int(x.sum()),int(y.sum())
+        if max(nx,ny)<8:continue
+        if min(nx,ny)<8 or min(float((x*yd).sum())/nx,float((y*xd).sum())/ny)<.94:return False
+    return True
+
+
+def _same_caption(reference,candidate):
+    return _same_caption_pixels(reference,candidate) or _same_bright_caption(reference,candidate)
+
+
+def _carry_bright_caption(donor_source,recipient,stable):
+    """Render confirmed bright lettering on the recipient's own background."""
+    import cv2
+    import numpy as np
+    from video_text import _caption_ink
+    def glyphs(pixels):
+        gray=cv2.cvtColor(pixels[:,:,:3],cv2.COLOR_RGB2GRAY)
+        bright=(gray>170).astype(np.uint8)
+        edges=_caption_ink(pixels[:,:,:3])
+        count,labels,stats,_=cv2.connectedComponentsWithStats(bright,8)
+        selected=np.zeros_like(bright)
+        for idx in range(1,count):
+            if stats[idx,cv2.CC_STAT_AREA]>bright.size*.35:continue
+            component=labels==idx
+            if np.any(edges[component]):selected[component]=1
+        return selected
+    old=glyphs(recipient);new=glyphs(stable)
+    if min(int(old.sum()),int(new.sum()))<30:return None
+    erase=cv2.dilate(old,np.ones((7,7),np.uint8))
+    rgb=cv2.inpaint(recipient[:,:,:3].copy(),erase,3,cv2.INPAINT_TELEA)
+    overlay=cv2.dilate(new,np.ones((5,5),np.uint8))>0
+    rgb[overlay]=stable[:,:,:3][overlay]
+    result=recipient.copy();result[:,:,:3]=rgb
+    return result
 
 
 class _AnimationCaptionStabilizer:
@@ -448,7 +501,13 @@ class _AnimationCaptionStabilizer:
     def _conflicting_clean_read(report,anchor):
         # A standalone, known clean word in this frame is affirmative
         # evidence of a possible caption change, not merely an OCR miss.
-        readings=report.get('recognized') or []
+        boxes=report.get('recognized_boxes')
+        if isinstance(boxes,list):
+            readings=[r['text'] for r in boxes if isinstance(r,dict) and isinstance(r.get('text'),str)
+                      and (b:=_caption_box(r,(10**7,10**7))) is not None
+                      and _caption_overlap(b,anchor['box'])>=.7]
+        else:
+            readings=report.get('recognized') or []
         if len(readings)!=1 or not isinstance(readings[0],str):return False
         text=readings[0].strip()
         if not text.isalpha() or _caption_identity(text) in anchor['identity']:return False
@@ -476,10 +535,10 @@ class _AnimationCaptionStabilizer:
         report['rewrite_unresolved']=max(0,unresolved-old_pending)+max(0,len(records)-len(rewritten))
         report['censored']=retained+records
         report['rewritten']=retained_rewrites+rewritten
-        diagnostic=report.setdefault('rewrite_diagnostics',{})
-        if isinstance(diagnostic,dict):
-            diagnostic['detected']=len(report['censored'])
-            diagnostic['rewritten']=len(report['rewritten'])
+        counters=report.setdefault('rewrite_diagnostics',{})
+        if isinstance(counters,dict):
+            counters['detected']=len(report['censored'])
+            counters['rewritten']=len(report['rewritten'])
         report.setdefault('temporal_tracks',[]).append({'source_frame':donor_frame+1,'frame':recipient_frame+1,
                               'box':list(box),'mode':'verified_rewrite' if donor['verified'] else 'blur'})
 
@@ -562,14 +621,44 @@ class _AnimationCaptionStabilizer:
                 if patch!=box and any(
                         not _same_caption(expanded_reference,_caption_features(source_pixels(i)[dt:db,dl:dr]))
                         for i in members if i!=reference_frame):continue
-                with Image.open(self.frames[donor_frame][1]) as image:stable=image.convert('RGBA').crop(patch)
+                with Image.open(self.frames[donor_frame][1]) as image:stable=np.asarray(image.convert('RGBA').crop(patch)).copy()
+                donor_source=source_pixels(donor_frame)[dt:db,dl:dr]
+                edit_mask=np.any(stable!=donor_source,axis=2)
+                if not edit_mask.any():continue
                 for i,hit in members.items():
-                    if hit:claimed[i].add(hit[0])
-                    committed[i].append(patch)
-                    if i==donor_frame:continue
+                    if i==donor_frame:
+                        if hit:claimed[i].add(hit[0])
+                        committed[i].append(patch)
+                        continue
+                    recipient=source_pixels(i)[dt:db,dl:dr]
+                    delta=np.abs(recipient.astype(np.int16)-donor_source.astype(np.int16))
+                    # Reuse only the edited pixels. A changing background must
+                    # never be frozen by pasting the donor's whole rectangle.
+                    same_patch=False;carried=None
+                    if (donor['verified'] and float(delta[:,:,:3].mean())>3
+                        and _same_bright_caption(_caption_features(donor_source),_caption_features(recipient))):
+                        carried=_carry_bright_caption(donor_source,recipient,stable)
+                    if carried is None and (float(delta[edit_mask].mean())>14 or float(np.percentile(delta[edit_mask],90))>40):
+                        if carried is not None:pass
+                        else:
+                        # Flat caption cards can change the colour of the same
+                        # glyphs. Only copy the complete patch when the border
+                        # and the flat background are demonstrably unchanged.
+                            border=np.concatenate((donor_source[0],donor_source[-1],donor_source[:,0],donor_source[:,-1]))
+                            bg=np.median(border[:,:3],axis=0)
+                            background=(np.max(np.abs(donor_source[:,:,:3].astype(float)-bg),axis=2)<12)
+                            if (background.mean()<.35 or not background.any()
+                                or float(np.max(delta[background]))>3
+                                or not _same_caption_pixels(_caption_features(donor_source),_caption_features(recipient))):
+                                continue
+                            same_patch=True
                     _,destination,report,size=self.frames[i]
                     with Image.open(destination) as image:output=image.convert('RGBA')
-                    output.paste(stable,(dl,dt));output.save(destination)
+                    patch_pixels=carried if carried is not None else stable.copy() if same_patch else recipient.copy()
+                    if carried is None and not same_patch:patch_pixels[edit_mask]=stable[edit_mask]
+                    output.paste(Image.fromarray(patch_pixels),(dl,dt));output.save(destination)
+                    if hit:claimed[i].add(hit[0])
+                    committed[i].append(patch)
                     self._transfer_report(report,patch,donor,donor_frame,i,size)
                     if diagnostic:diagnostic({'stage':'animation_caption','outcome':'stabilized',
                         'frame':i+1,'source_frame':donor_frame+1,'mode':'rewrite' if donor['verified'] else 'blur',

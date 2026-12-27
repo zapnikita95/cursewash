@@ -1689,6 +1689,35 @@ def _recover_terminal_ink(core, direct, source, boxes):
     return recovered,changed
 
 
+def _remove_clipped_display_tips(plane, proposed, edits, style):
+    """Recover opaque glyph tips extending beyond a tall detector plane."""
+    fill=np.asarray(style['fill'],dtype=np.float32)
+    if plane.height<110 or float(fill.mean())<180:
+        return proposed,None
+    src=plane.source
+    h,w=src.shape[:2]
+    inside=cv2.warpPerspective(np.ones(edits.shape,np.uint8),plane.inverse,(w,h),flags=cv2.INTER_NEAREST)>0
+    painted=cv2.warpPerspective(edits,plane.inverse,(w,h),flags=cv2.INTER_NEAREST)>0
+    near=cv2.dilate(painted.astype(np.uint8),np.ones((7,7),np.uint8))>0
+    ink=(np.linalg.norm(src[:,:,:3].astype(np.float32)-fill,axis=2)<45)&(src[:,:,3]>245)
+    count,labels,stats,_=cv2.connectedComponentsWithStats(ink.astype(np.uint8),8)
+    tips=np.zeros((h,w),np.uint8)
+    for idx in range(1,count):
+        x,y,cw,ch,area=stats[idx]
+        if area<8 or area>plane.height**2*.6 or ch>plane.height*1.5:continue
+        component=labels==idx
+        if np.any(component&near&inside) and np.any(component&~inside):
+            tips[component&~inside]=255
+    if not tips.any():return proposed,None
+    tips=cv2.dilate(tips,np.ones((5,5),np.uint8))
+    tips[inside]=0
+    if not tips.any():return proposed,None
+    out=np.array(proposed.convert('RGBA'))
+    out[:,:,:3]=cv2.inpaint(out[:,:,:3].copy(),tips,3,cv2.INPAINT_TELEA)
+    ys,xs=np.where(tips>0)
+    return Image.fromarray(out),[int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)]
+
+
 def render_span(plane, current, style, start, end, replacement):
     box=plane.span(start,end)
     if box is None or not replacement.strip():
@@ -2076,6 +2105,10 @@ def render_span(plane, current, style, start, end, replacement):
     proposed,changed=plane.commit(current,warped,edits)
     if changed is None:
         return None
+    if whole_row and style['score']>=.80:
+        proposed,tips=_remove_clipped_display_tips(plane,proposed,edits,style)
+        if tips:
+            changed=[min(changed[0],tips[0]),min(changed[1],tips[1]),max(changed[2],tips[2]),max(changed[3],tips[3])]
     evidence={key:style[key] for key in ('font','score','stretch','fill','stroke','outline','ranking','shear','layout','boldness')}
     evidence.update(box=changed,method='line_style_glyph_fit',width_ratio=round(target_w/max(1,natural),3),
                     whole_row=whole_row,fit_scale=round(fit_scale,3),rendered_stroke=stroke,

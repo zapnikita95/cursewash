@@ -665,8 +665,14 @@ def _verify_preserved_spans(plane, current, proposed, rendered, reads):
             return False
     for edit,evidence in rendered:
         expected=_key(edit['replacement'])
-        if not any(read['confidence']>=.72 and not read['profane']
-                   and expected in _key(read['text']) for read in reads):
+        # Repeated laughter and decorative lettering can lower the score of
+        # an otherwise readable line. A low-scoring token is only a candidate
+        # here. The isolated rendered span must still pass the check below.
+        import re
+        contextual=any(read['confidence']>=.50 and not read['profane']
+                       and any(_key(token)==expected for token in re.findall(r'[А-Яа-яЁё]+',read['text']))
+                       for read in reads)
+        if not contextual:
             return False
         l,t,r,b=evidence['plane_new_ink']
         margin=max(2,evidence.get('rendered_stroke',0)+1)
@@ -683,6 +689,8 @@ def _verify_preserved_spans(plane, current, proposed, rendered, reads):
                 return False
             if _key(text)==expected and confidence>=.65:
                 exact.append(confidence)
+        if exact and max(exact)>=.72 and contextual:
+            continue
         if not exact or (len(exact)<2 and max(exact)<.88):
             # Very small isolated italic words may need their line context.
             # Two independent full reads of a new, unique replacement can
@@ -1028,6 +1036,7 @@ def process_line_image(source,destination,*,progress=None,proposal_cache=None,di
     diagnostics={'detected':len(targets),'candidates':len(targets),'unlocated':0,'no_candidate':0,
                  'render_hold':0,'verify_hold':0,'exceptions':0,'rewritten':0}
     report={'source':str(source),'output':str(destination),'recognized':[line['text'] for line in lines],
+            'recognized_boxes':[{'text':line['text'],'box':line['box']} for line in lines],
             'censored':[],'rewrite_candidates':[],'rewritten':[],
             'rewrite_diagnostics':diagnostics,'ocr_passes':{'line_ocr':len(lines)},
             'cloud_review':cloud_meta,'rewrite_unresolved':0,'difficulty':[]}

@@ -17,13 +17,25 @@ def line(text, aliases=None):
 
 
 class LineSemanticTests(unittest.TestCase):
+    def test_embedded_idioms_preserve_meaning(self):
+        for original,expected in (
+            ('Это в рот ебал','Это оставил без внимания'),
+            ('Это в рот ебала','Это оставила без внимания'),
+            ('Это в рот ебали','Это оставили без внимания'),
+            ('Пиздец нахуй','Полный кошмар'),
+            ('Да поебать мне','Да всё равно'),
+        ):
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertEqual(result['expected'].casefold(),expected.casefold())
+
     def test_exhaustion_indifference_and_adverb(self):
         for original,expected in (
             ('Дебил,','Болван,'),
             ('Дебилы','Болваны'),
             ('ЗАЕБАНАЯ НАХУЙ','ОЧЕНЬ УСТАВШАЯ'),
             ('Мне поебать','Мне всё равно'),
-            ('Да поебать мне','Да мне всё равно'),
+            ('Да поебать мне','Да всё равно'),
             ('Как же мне хуёво','Как же мне плохо'),
         ):
             with self.subTest(original=original):
