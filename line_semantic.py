@@ -48,6 +48,7 @@ def _cache_miss(proposal_cache,key):
 
 
 _EMBEDDED_IDIOMS=(
+    (re.compile(r'(?<!\w)сукин\s+сын(?!\w)',re.I),'негодяй'),
     # In this construction the second word intensifies exhaustion.
     (re.compile(r'(?<!\w)за[её]банн?ая\s+нахуй(?!\w)',re.I),'очень уставшая'),
     (re.compile(r'(?<!\w)за[её]банн?ый\s+нахуй(?!\w)',re.I),'очень уставший'),
@@ -133,7 +134,9 @@ def _stretch_replacement(replacement,source):
     first=re.search(r'[а-яё]+',replacement,re.I)
     vowels=list(_VOWEL.finditer(first[0])) if first else []
     if not vowels:return replacement
-    vowel=vowels[-1]
+    # Ё marks the stressed vowel and should be elongated before an
+    # unstressed reflexive ending such as -ся.
+    vowel=next((v for v in vowels if v[0].casefold()=='ё'),vowels[-1])
     i=first.start()+vowel.start()
     return replacement[:i]+replacement[i]*min(repeats,_MAX_RENDERED_VOWELS)+replacement[i+1:]
 

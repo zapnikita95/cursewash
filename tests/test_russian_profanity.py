@@ -3,6 +3,14 @@ from russian_profanity import find_profanity, is_profanity, profanity_spans, use
 
 
 class RussianProfanityTests(unittest.TestCase):
+    def test_new_reflexive_and_agent_forms(self):
+        for source in ('ебётся','ебёёёётся','отъебиииись','наебщик','наёбщица','мудень','нахера','похерить'):
+            with self.subTest(source=source):
+                self.assertEqual(profanity_spans(source),[(0,len(source))])
+        for source in ('педикюр','педикюрша','педикюрный','колеблется','изобретатель'):
+            self.assertFalse(is_profanity(source),source)
+        with use_profanity_level('extended'):
+            self.assertTrue(is_profanity('хреновина'))
     def test_stretched_forms_and_prefixed_words_have_complete_spans(self):
         for word in ('БЛЯЯЯ','бляяяя','бллляяя','бляядь','выеби','выебу','ахуеете'):
             with self.subTest(word=word):

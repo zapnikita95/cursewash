@@ -81,6 +81,26 @@ _NOUN_FAMILIES=(
  ('п[ие]зд[оа]больщик','сапожник','сапожник',('болтун','врун','лжец','лгун','брехун','обманщик','пустослов'),'liar'),
  ('п[ие]зд[оа]болк','болтушка','болтушк',('болтушка','лгунья','врунья','обманщица'),'liar'),
  ('(?:херо|хрено)плет','поэт','поэт',('болтун','врун','лжец','лгун','брехун','пустослов'),'liar'),
+ ('хуеплет','поэт','поэт',('болтун','врун','лжец'),'liar'),
+ ('п[ие]здун','болтун','болтун',('врун','болтун','лгун'),'liar'),
+ ('наебщик','сапожник','сапожник',('обманщик','мошенник'),'liar'),
+ ('наебщиц','работница','работниц',('обманщица','мошенница'),'liar'),
+ ('(?:про|разъ)ебщик','сапожник','сапожник',('растяпа','разгильдяй'),'clumsiness'),
+ ('объебщик','сапожник','сапожник',('обманщик','мошенник'),'liar'),
+ ('(?:на|объ)ебалов','зеркало','зеркал',('враньё','мошенничество'),'deception'),
+ ('п[ие]здюган','клоун','клоун',('сопляк','балбес'),'insult'),
+ ('п[ие]здолиз','подхалим','подхалим',('подхалим','подлиза'),'flatterer'),
+ ('п[ие]здорван','молодец','молод',('негодяй','мерзавец'),'insult'),
+ ('блядунь','колдунья','колдунь',('ветреница','гуляка'),'insult'),
+ ('мудачк','болтушка','болтушк',('дурочка','гадина'),'insult'),
+ ('гандончик','клоун','клоун',('болван','мерзавец'),'insult'),
+ ('муд','пень','п',('болван',),'insult'),
+ ('расп[ие]здяйств','разгильдяйство','разгильдяйств',('разгильдяйство','безалаберность'),'nonsense'),
+ ('п[ие]здюлин','оплеуха','оплеух',('оплеуха','пощёчина'),'injury'),
+ ('блядств','бесчинство','бесчинств',('бесчинство','распутство'),'nonsense'),
+ ('блядун','болтун','болтун',('гуляка','ловелас'),'insult'),
+ ('блядин','гадина','гадин',('гадина','мерзавка'),'insult'),
+ ('мудачь','дурачьё','дурачь',('дурачьё','хамьё'),'insult'),
  ('п[ие]здеж','нож','нож',('обман','вымысел','враньё','ложь'),'deception'),
  ('долб[оа]еб','клоун','клоун',('болван','балбес','дурак','придурок','дуралей'),'insult'),
  ('мудоеб','клоун','клоун',('болван','балбес','дурак','придурок'),'insult'),
@@ -405,7 +425,7 @@ def _attack_form(token):
   if ending in ('ать','нуть','уть','ить'):
    return family,'INFN',set()
   if ending in ('и','ни','ите','ните'):
-   return family,'VERB',{'impr','plur' if ending.endswith('те') else 'sing'}
+   return family,'VERB',{'impr','excl','plur' if ending.endswith('те') else 'sing'}
  return None
 
 
@@ -421,6 +441,8 @@ def _attack_intent(source,token,start,morph):
  # A destination changes the sense of a verb such as уебать/уебал.
  if lower and lower[0] in _MOTION_DESTINATIONS:return None
  if family=='beating':return ('beating',form)
+ if lower and lower[0]=='по' and len(lower)>1 and any(p.tag.POS=='NOUN' and p.tag.case=='datv' for p in morph.parse(lower[1])):
+  return ('object_hit',form)
  if lower and lower[0] in _DRINK_OBJECTS|_SPEECH_OBJECTS:return None
  instruments={'метла','палка','кулак','рука','нога','ботинок','бутылка','кирпич','дубинка','ремень','прут','лопата','сковородка','молоток','камень','стул'}
  instrument=False
@@ -611,13 +633,123 @@ def _ordinary_verb_fallback(token,morph):
   past=re.fullmatch(r'(?:ал|ул|ил)([аои]?)',ending)
   features={'past','indc'}|_PAST_GENDERS[past.group(1)] if past else None
   if ending in _FUTURE_ENDINGS:features={'futr','indc'}|_FUTURE_ENDINGS[ending]
-  if ending in ('и','ни','ите','ните'):features={'impr','plur' if ending.endswith('те') else 'sing'}
+  if ending in ('и','ни','ите','ните'):features={'impr','excl','plur' if ending.endswith('те') else 'sing'}
   if not features:continue
   for parsed in morph.parse(lemma):
    if parsed.tag.POS!='INFN':continue
    inflected=parsed.inflect(features)
    if inflected:return inflected.word
  return None
+
+
+def _inflect_action(morph, lemma, ending):
+ """Map a productive vulgar conjugation onto the same grammatical form."""
+ if ending in ('ать','аться','ывать','ываться'):return lemma
+ reflexive=ending.endswith(('ся','сь'))
+ if reflexive:ending=ending[:-2]
+ habitual=ending.startswith('ыва')
+ if habitual:ending=ending[3:]
+ past=re.fullmatch(r'ал([аио]?)',ending) if not habitual else re.fullmatch(r'л([аио]?)',ending)
+ if past:features={'past','indc'}|_PAST_GENDERS[past.group(1)]
+ elif ending in ('и','ите','й','йте'):features={'impr','excl','plur' if ending.endswith('те') else 'sing'}
+ else:
+  present={'ю':'у','ют':'ут'}
+  form=_FUTURE_ENDINGS.get(present.get(ending,ending))
+  if not form:return None
+  features={'pres','indc'}|form
+ for parsed in morph.parse(lemma):
+  if parsed.tag.POS!='INFN':continue
+  if 'pres' in features or 'futr' in features:
+   features=features-{'pres','futr'}|({'futr'} if parsed.tag.aspect=='perf' else {'pres'})
+  inflected=parsed.inflect(features)
+  if inflected and features<=set(inflected.tag.grammemes):return inflected.word
+ return None
+
+
+def _participial_action(morph,token,lemma):
+ """Inflect the replacement as a participle or gerund, including reflexives."""
+ word=token.casefold().replace('ё','е')
+ gerund=re.search(r'(?:авшись|ываясь|ывая|авши|ав)$',word)
+ participle=re.search(r'(авш|ывавш|ущ|ывающ|анн)('+_ADJECTIVE_ENDING+r')(?:ся)?$',word)
+ if not gerund and not participle:return None
+ for base in morph.parse(lemma):
+  if base.tag.POS!='INFN':continue
+  if gerund:
+   forms=[p for p in base.lexeme if p.tag.POS=='GRND']
+   if forms:
+    return next((p.word for p in forms if p.tag.tense==('pres' if 'ывая' in word else 'past')),forms[0].word)
+  else:
+   tense='pres' if participle[1] in {'ущ','ывающ'} else 'past'
+   voice='pssv' if participle[1]=='анн' else 'actv'
+   dimensions={'sing','plur','nomn','gent','datv','accs','ablt','loct','masc','femn','neut','anim','inan'}
+   for source in morph.parse(token):
+    if source.tag.POS not in {'PRTF','ADJF'}:continue
+    features=set(source.tag.grammemes)&dimensions
+    for p in base.lexeme:
+     if p.tag.POS=='PRTF' and p.tag.tense==tense and p.tag.voice==voice and features<=set(p.tag.grammemes):return p.word
+ return None
+
+
+def _reflexive_action(token,prefix,suffix,morph):
+ """Resolve common contextual verb families before the generic model gate."""
+ word=token.casefold().replace('ё','е')
+ if word=='заебись':return None  # conventional positive exclamation
+ match=re.fullmatch(r'(?P<prefix>подза|отъ?|до|подъ?|за|на|про|разъ?|съ?|у|по|въ|пере)?еб(?P<ending>.*)',word)
+ if not match:return None
+ stem=match['prefix'] or ''; ending=match['ending']
+ reflexive=ending.endswith(('ся','сь'))
+ habitual=ending.startswith('ыва')
+ # "с задачей" and "над проектом" denote effort; an animate partner
+ # or a standalone reflexive denotes the colloquial intimate action.
+ if stem in ('','по') and reflexive:
+  after=re.findall(r'[а-яё]+',suffix.casefold())
+  task=False
+  governed=next((i for i,w in enumerate(after[:4]) if w in {'с','со','над'}),None)
+  if governed is not None:
+   for following in after[governed+1:governed+5]:
+    forms=morph.parse(following)
+    # The first noun after the governed preposition determines the sense.
+    nouns=[p for p in forms if p.tag.POS=='NOUN' and p.tag.case=='ablt']
+    if nouns:
+     task=all(p.tag.animacy=='inan' for p in nouns)
+     break
+   if after[governed]=='над' or after[governed+1:governed+2] in (['этим'],['этой']):task=True
+  if task:
+   lemma='повозиться' if stem else 'возиться'
+   return _participial_action(morph,token,lemma) or _inflect_action(morph,lemma,ending)
+  if not stem:
+   participle=re.fullmatch(r'(авш|ущ)('+_ADJECTIVE_ENDING+r')ся',ending)
+   if participle:return 'шпёх'+('авш' if participle[1]=='авш' else 'ающ')+participle[2]+'ся'
+   conversational={'аться':'шпёхаться','усь':'шпёхаюсь','ешься':'шпёхаешься','ется':'шпёхается',
+       'емся':'шпёхаемся','етесь':'шпёхаетесь','утся':'шпёхаются','ался':'шпёхался','алась':'шпёхалась',
+       'алось':'шпёхалось','ались':'шпёхались','ись':'шпёхайся','итесь':'шпёхайтесь'}
+   return conversational.get(ending)
+  conversational={'аться':'пошпёхаться','ался':'пошпёхался','алась':'пошпёхалась','алось':'пошпёхалось','ались':'пошпёхались'}
+  return conversational.get(ending)
+ if not stem and not reflexive:
+  # Standalone infinitives and exclamations have already been classified.
+  nominal=_noun_intent(token,prefix,suffix,morph)
+  if nominal and nominal[0]=='face':return None
+  if re.search(r'[а-яё]',prefix+suffix,re.I):
+   forms={'ать':'шпёхать','у':'шпёхаю','ешь':'шпёхаешь','ет':'шпёхает','ем':'шпёхаем','ете':'шпёхаете','ут':'шпёхают',
+          'ал':'шпёхал','ала':'шпёхала','ало':'шпёхало','али':'шпёхали','и':'шпёхай','ите':'шпёхайте'}
+   return forms.get(ending)
+ if stem in ('от','отъ') and reflexive:lemma='отставать' if habitual else 'отстать'
+ elif stem=='до' and reflexive:lemma='докапываться' if habitual else 'докопаться'
+ elif stem in ('под','подъ') and not reflexive:lemma='подкалывать' if habitual else 'подколоть'
+ elif stem in ('за','подза') and not reflexive:lemma='доставать' if habitual else 'достать'
+ elif stem=='на' and reflexive:lemma='ошибаться' if habitual else 'ошибиться'
+ elif stem=='на' and not reflexive:lemma='обманывать' if habitual else 'обмануть'
+ elif stem=='про' and reflexive:lemma='оплошать'
+ elif stem=='про' and not reflexive:lemma='терять' if habitual else 'потерять'
+ elif stem=='за' and reflexive:lemma='уставать' if habitual else 'устать'
+ elif stem in ('раз','разъ') and reflexive:lemma='разбиваться' if habitual else 'разбиться'
+ elif stem in ('с','съ'):lemma='смываться' if habitual else 'смыться'
+ elif stem=='у' and reflexive:lemma='грохнуться'
+ elif stem=='въ' and re.match(r'\s*в\s+',suffix):lemma='врезаться'
+ else:return None
+ if habitual and ending in ('ывать','ываться'):return lemma
+ return _participial_action(morph,token,lemma) or _inflect_action(morph,lemma,ending)
 
 
 def _praise_form(token,prefix,morph):
@@ -671,6 +803,9 @@ _SHORT_CLEAN={'я','мы','ты','вы','он','она','оно','и','а','но
 def _recognized_profane_word(word,morph):
  """Only a complete lexical/morphological form can anchor a merged split."""
  if not profanity_spans(word):return False
+ if re.fullmatch(r'ебуч(?:'+_ADJECTIVE_ENDING+r')',word.replace('ё','е'),re.I):return True
+ if re.fullmatch(r'(?:подза|отъ?|до|подъ?|за|на|про|разъ?|съ?|у|по|въ|пере|вы|объ?|при|изъ?)?еб(?:ать|ал[аио]?|али|у|ешь|ет|ем|ете|ут|и|ите|ыва(?:ть|ю|ешь|ет|ем|ете|ют|л[аио]?|ли|й|йте))(?:ся|сь)?',word.replace('ё','е'),re.I):
+  return True
  return (bool(_INDIFFERENCE_FORMS.fullmatch(word)) or word in {'дохуя','нихуя','нехуя','блеать'} or
          bool(_QUESTION_MARKER.fullmatch(word)) or word.replace('ё','е') in _EXCLAMATION_VARIANTS or
          bool(_noun_form(word,morph)) or bool(_ordinary_verb_fallback(word,morph)) or
@@ -858,9 +993,9 @@ def _question_replacement(word,suffix,morph,prefix=''):
  """Recover the unexpressed object of the colloquial question where present."""
  after=re.findall(r'[а-яё]+',suffix.casefold())
  pronouns={'я','мы','ты','вы','он','она','оно','они'}
- if word in _DIRECTIONAL_PARTICLES|{'нахуя'} and after in (['надо'],['нужно']):
+ if word in _DIRECTIONAL_PARTICLES|{'нахуя','нахера'} and after in (['надо'],['нужно']):
   return 'зачем это'
- if word=='нахуя':return 'зачем'
+ if word in {'нахуя','нахера'}:return 'зачем'
  # Postposed colloquial emphasis follows an interrogative, while the
  # same root after a movement/imperative verb is a directional insult.
  left=_clause_words(prefix)
@@ -931,6 +1066,8 @@ def _discourse_contract(word,prefix,suffix,morph):
            else {'зачем это','для чего это'} if question=='зачем это' else {'почему','зачем','с чего'})
   return 'question_semantic_class',options,question
  if word in _DIRECTIONAL_PARTICLES:
+  if before[-2:]==['да','ну'] and after:
+   return 'dismissal_semantic_class',{'к черту','к чёрту'},'к чёрту'
   if (_dismissal_intent(word,prefix,morph) or (after and after[0] in {'отсюда','оттуда','подальше'})
       or (not after and _noisy_dismissal_intent(prefix,morph))):
    return 'dismissal_semantic_class',{'прочь','лесом','вон','к черту','подальше'},'прочь'
@@ -991,6 +1128,63 @@ def _contextual_fallback(source,token,start,morph):
  if contract:return contract[2]
  vyeb=_vyeb_replacement(word,suffix)
  if vyeb:return vyeb
+ action=_reflexive_action(token,prefix,suffix,morph)
+ if action:return action
+ if re.fullmatch(r'залуп(?:аться|аюсь|аешься|ается|аемся|аетесь|аются|айся|айтесь|ался|алась|ались)',word):
+  return 'возмущ'+word[5:]
+ if re.fullmatch(r'зап[ие]зд(?:елся|елась|елось|елись)',word):
+  return 'заболтал'+word[8:]
+ if word=='хуевенько':return 'плоховато'
+ if word=='пиздос':return 'кошмар'
+ if word=='пиздюля':return 'затрещина'
+ if re.fullmatch(r'п[ие]здюшк(?:а|и|е|у|ой|ою|ам|ами|ах)',word):
+  if re.search(r'\b(?:ты|эта|маленькая|мелкая|девочка)\b',prefix+' '+suffix,re.I):
+   return _inflected_like(morph,token,'малявка','NOUN')
+ if re.fullmatch(r'п[ие]здюка(?:ть|ю|ешь|ет|ем|ете|ют|л[аио]?|ли|й|йте)',word):
+  tail=word[7:]
+  if re.match(r'\s*(?:домой|туда|сюда|обратно|по дороге)\b',suffix,re.I):lemma='топать'
+  elif re.match(r'\s*(?:матом|бранью)\b',suffix,re.I):lemma='ругаться'
+  elif re.match(r'\s*по\s+(?:стол|мяч|двер|стен)',suffix,re.I):lemma='стучать'
+  else:lemma=None
+  if lemma:
+   endings={'ть':'ать','ю':'у','ешь':'ешь','ет':'ет','ем':'ем','ете':'ете','ют':'ут','л':'ал','ла':'ала','ло':'ало','ли':'али','й':'и','йте':'ите'}
+   if tail in endings:return _inflect_action(morph,lemma,endings[tail])
+ if word=='охуительнейший':return 'великолепнейший'
+ if re.fullmatch(r'похуист(?:а|у|ом|е|ы|ов|ам|ами|ах)?',word):return 'пофигист'+word[7:]
+ if word=='долбоебизм':return 'глупость'
+ if word=='херотень':return 'ерунда'
+ if re.fullmatch(r'хреновин(?:а|ы|е|у|ой|ам|ами|ах)',word):return 'штуковин'+word[8:]
+ if re.fullmatch(r'похер(?:ить|ил[аио]?|или|ю|ишь|ит|им|ите|ят)',word):
+  form={'ить':'ать','ил':'ал','ила':'ала','ило':'ало','или':'али','ю':'у','ишь':'ешь','ит':'ет','им':'ем','ите':'ете','ят':'ут'}[word[5:]]
+  return _inflect_action(morph,'загубить',form)
+ if word=='хуяк':return 'бах'
+ if word.startswith('хуякн') or word.startswith('хуйн'):
+  tail=word[5:] if word.startswith('хуякн') else word[4:]
+  forms={'уть':'ать','ул':'ал','ула':'ала','уло':'ало','ули':'али','у':'у','ешь':'ешь','ет':'ет','ем':'ем','ете':'ете','ут':'ут','и':'и','ите':'ите'}
+  if tail in forms:return _inflect_action(morph,'шарахнуть',forms[tail])
+ if word.startswith('заебательск'):
+  return _inflected_like(morph,token,'замечательный','ADJF')
+ promiscuous=re.fullmatch(r'бляд(?:овать|у(ю|ешь|ет|ем|ете|ют)|ова(л[аио]?|ли)|уй(те)?)',word)
+ if promiscuous:
+  if word=='блядовать':return 'гулять'
+  if promiscuous[1]:return 'гуля'+promiscuous[1]
+  if promiscuous[2]:return 'гуля'+promiscuous[2]
+  return 'гуляй'+(promiscuous[3] or '')
+ if re.fullmatch(r'п[ие]зданул(?:ся|ась|ось|ись)|п[ие]здануться',word):
+  tail=re.search(r'(?:нуться|нулся|нулась|нулось|нулись)$',word).group()
+  forms={'нуться':'аться','нулся':'ался','нулась':'алась','нулось':'алось','нулись':'ались'}
+  lemma='свихнуться' if '?' in suffix or re.search(r'\b(?:ты|вы)\s*$',prefix,re.I) else 'грохнуться'
+  return _inflect_action(morph,lemma,forms[tail])
+ if re.fullmatch(r'х[уе]яр(?:ит|ят|ил[аио]?|или)',word) and re.search(r'\bдожд[ьяюе]\b',prefix+' '+suffix,re.I):
+  return {'хуярит':'льёт','хуярят':'льют','хуярил':'лил','хуярила':'лила','хуярило':'лило','хуярили':'лили'}.get(word)
+ broad_action=re.fullmatch(r'(?:хуяр|хуяч|п[ие]здяч)(ить|ю|у|ишь|ит|им|ите|ят|ат|ил[аио]?|или|ь|ьте)',word)
+ if broad_action:
+  ending=broad_action[1]
+  return 'фигач'+{'ю':'у','ят':'ат'}.get(ending,ending)
+ if word.startswith('ебаш') and re.match(r'\s*по\s+(?:враг|противник|мишен)',suffix,re.I):
+  return _inflect_action(morph,'бить',{'ить':'ать','ит':'ет','ишь':'ешь','им':'ем','ите':'ете','ат':'ут','у':'у','ил':'ал','ила':'ала','или':'али'}.get(word[4:],''))
+ if re.fullmatch(r'п[ие]зд(?:ит|ишь|им|ите|ят|ил[аио]?|или)',word) and re.search(r'\b(?:из магазина|из кармана|из кассы|чуж[а-яё]+|товар|кошел[её]к)\b',suffix,re.I):
+  return _inflect_action(morph,'красть',{'ит':'ет','ишь':'ешь','им':'ем','ите':'ете','ят':'ут','ил':'ал','ила':'ала','ило':'ало','или':'али'}.get(word[4:],''))
  non_attack=_non_attack_verb_intent(word,suffix,morph)
  if non_attack:return _non_attack_fallback(non_attack,morph)
  if word in {'срать','насрать'}:

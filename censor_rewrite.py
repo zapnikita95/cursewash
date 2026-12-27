@@ -127,7 +127,13 @@ def _known_checker():
   from functools import lru_cache
   known=_morph().word_is_known
   common={'капец','ёпта','треш','трэш','фигня','движуха','люлей','люли','пофиг','пофиге'}
-  return lambda word: word.casefold() in common or bool(re.fullmatch(r'офиг(?:ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|евал[аио]?|евали)',word,re.I)) or known(word)
+  return lambda word: (word.casefold() in common
+   or bool(re.fullmatch(r'офиг(?:ел[аио]?|ели|еть|ею|еешь|еет|еем|еете|еют|евал[аио]?|евали)',word,re.I))
+   or bool(re.fullmatch(r'(?:по)?шп[её]ха(?:ть|ю|ешь|ет|ем|ете|ют|л[аио]?|й|йте)(?:ся|сь)?',word,re.I))
+   or bool(re.fullmatch(r'пофигист(?:а|у|ом|е|ы|ов|ам|ами|ах)?',word,re.I))
+   or bool(re.fullmatch(r'фигач(?:ить|у|ишь|ит|им|ите|ат|ил[аио]?|или|ь|ьте)',word,re.I))
+   or bool(re.fullmatch(r'(?:по)?шп[её]ха(?:ющ|вш)(?:ий|ая|ее|ие|ого|ой|ому|им|ими|их|ую|ем)(?:ся)?',word,re.I))
+   or known(word))
  except (ImportError,RuntimeError,OSError):return None
 
 from functools import lru_cache

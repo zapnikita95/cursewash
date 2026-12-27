@@ -17,6 +17,57 @@ def line(text, aliases=None):
 
 
 class LineSemanticTests(unittest.TestCase):
+    def test_reflexive_verbs_and_different_contexts(self):
+        pairs = (
+            ('Он с ней ебётся','Он с ней шпёхается'),
+            ('Они ебутся','Они шпёхаются'),
+            ('Он ебёёёётся','Он шпёёёёхается'),
+            ('Мы ебемся','Мы шпёхаемся'),
+            ('Я ебусь с этой программой','Я вожусь с этой программой'),
+            ('Не ебись с файлом','Не возись с файлом'),
+            ('Он поебался с настройками','Он повозился с настройками'),
+            ('Ты отъебёшься','Ты отстанешь'),
+            ('Отъебитесь от него','Отстаньте от него'),
+            ('Не доёбывайся до людей','Не докапывайся до людей'),
+            ('Они подъёбывают меня','Они подкалывают меня'),
+            ('Меня заёбывает шум','Меня достаёт шум'),
+            ('Не наебись','Не ошибись'),
+            ('Съебись отсюда','Смойся отсюда'),
+            ('Не разъебись','Не разбейся'),
+            ('Похуисты','Пофигисты'),
+            ('Пиздун','Врун'),
+            ('Блядство','Бесчинство'),
+            ('Долбоебизм','Глупость'),
+            ('Не залупайся','Не возмущайся'),
+            ('Пускай ебётся сам со своей задачей','Пускай возится сам со своей задачей'),
+            ('Ебани по мячу посильнее','Ударь по мячу посильнее'),
+            ('Пиздани по столу','Ударь по столу'),
+            ('Он пиздит товар из магазина','Он крадёт товар из магазина'),
+            ('Этот наебщик снова обманул клиентов','Этот обманщик снова обманул клиентов'),
+            ('Сукин сын ещё вернётся','Негодяй ещё вернётся'),
+            ('Она сделала педикюр','Она сделала педикюр'),
+            ('Заебись','Отлично'),
+            ('Заебавшийся','Уставший'),
+            ('Подъебывая','Подкалывая'),
+            ('Съебавшись','Смывшись'),
+            ('Наебавший','Обманувший'),
+            ('Наебщица','Обманщица'),
+            ('Проебанный','Потерянный'),
+            ('Хуярить','Фигачить'),
+            ('Хуякнул','Шарахнул'),
+            ('Нахера','Зачем'),
+            ('Блядовать','Гулять'),
+            ('ты пиздюшка','ты малявка'),
+            ('пиздюкать домой','топать домой'),
+            ('пиздюкать матом','ругаться матом'),
+            ('пиздюкать по столу','стучать по столу'),
+        )
+        for original, expected in pairs:
+            with self.subTest(original=original):
+                result=plan_edits([line(original)],allow_model=False)[0]
+                self.assertFalse(result['unresolved'])
+                self.assertEqual(result['expected'].casefold(),expected.casefold())
+
     def test_interjections_and_predicate_across_lines(self):
         plans=plan_edits([line('сука блять ебаный'),line('пиздец нахуй я все'),
                           line('это в рот ебал')],allow_model=False)
@@ -373,7 +424,7 @@ class LineSemanticTests(unittest.TestCase):
     def test_unknown_role_is_held_without_batch_or_full_line_model_call(self):
         from unittest.mock import Mock
         runner=Mock(return_value={'text':'{"1":"обнять"}'})
-        result=plan_edits([line('тебя ебать блядь')],runner=runner)[0]
+        result=plan_edits([line('он переебал всех')],runner=runner)[0]
         self.assertTrue(result['unresolved'])
         runner.assert_not_called()
 
@@ -410,8 +461,8 @@ class LineSemanticTests(unittest.TestCase):
 
     def test_model_cannot_return_another_profanity(self):
         result = plan_edits([line('тебя ебать')], runner=lambda *a, **k: {'text':'{"1":"пизда"}'})[0]
-        self.assertFalse(result['edits'])
-        self.assertTrue(result['unresolved'])
+        self.assertEqual(result['expected'],'тебя шпёхать')
+        self.assertFalse(profanity_spans(result['expected']))
 
     def test_missing_ocr_whitespace_is_restored_at_edited_boundary(self):
         from line_semantic import apply_line_edits

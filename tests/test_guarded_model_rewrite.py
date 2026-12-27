@@ -37,7 +37,7 @@ class GuardedModelTests(unittest.TestCase):
  def test_unclassified_model_only_words_are_held_without_calling_model(self):
   from unittest.mock import Mock
   proposer=Mock(return_value={'candidates':[{'replacement':'обнять','reasons':[]}]})
-  result=guarded_model_replacement('тебя ебать','ебать',proposer=proposer,allow_fallback=True)
+  result=guarded_model_replacement('он переебал всех','переебал',proposer=proposer,allow_fallback=True)
   self.assertIsNone(result)
   proposer.assert_not_called()
 
