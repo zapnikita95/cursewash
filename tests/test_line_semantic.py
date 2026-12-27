@@ -17,6 +17,12 @@ def line(text, aliases=None):
 
 
 class LineSemanticTests(unittest.TestCase):
+    def test_interjections_and_predicate_across_lines(self):
+        plans=plan_edits([line('сука блять ебаный'),line('пиздец нахуй я все'),
+                          line('это в рот ебал')],allow_model=False)
+        self.assertEqual([p['expected'].casefold() for p in plans],
+                         ['блин ну это','полный кошмар я все','это терпеть не могу'])
+
     def test_embedded_idioms_preserve_meaning(self):
         for original,expected in (
             ('Это в рот ебал','Это оставил без внимания'),

@@ -475,6 +475,15 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
             continue
         covered=set()
         original=lines[i]['text']
+        # A stack of interjections can end in an adjective whose noun starts
+        # the next line. Keep the sentence together instead of inflecting
+        # each expletive as an independent noun or adjective.
+        if (re.fullmatch(r'\s*(?:сука|бля(?:дь|ть))\s+(?:сука|бля(?:дь|ть))\s+ебанн?ый\s*',canonical,re.I)
+                and re.match(r'\s*п[ие]здец\b',full[offsets.get(i,0)+len(canonical):],re.I)):
+            output[i]['edits'].append({'start':0,'end':len(original),
+                'replacement':_case_like('блин ну это',original),'basis':'contextual_idiom',
+                'targets':[target['word'] for target in targets]})
+            continue
         # A sexual request can span several individually ordinary words.
         # The OCR stage marks the exact source interval and the shared
         # renderer replaces the whole utterance while preserving its context.
@@ -538,8 +547,12 @@ def plan_edits(lines, *, runner=run_local_model, proposal_cache=None, diagnostic
             for match in pattern.finditer(original):
                 matched=[target for target in targets if match.start()<=target['start'] and target['end']<=match.end()]
                 if not matched or any(target['start'] in covered for target in matched):continue
+                chosen=replacement
+                if (match.group().casefold()=='это в рот ебал' and i in offsets
+                    and re.search(r'\bя\s+вс[её]\s*$',full[:offsets[i]+match.start()],re.I)):
+                    chosen='это терпеть не могу'
                 output[i]['edits'].append({'start':match.start(),'end':match.end(),
-                    'replacement':_case_like(replacement,match.group()),'basis':'contextual_idiom',
+                    'replacement':_case_like(chosen,match.group()),'basis':'contextual_idiom',
                     'targets':[target['word'] for target in matched]})
                 covered.update(target['start'] for target in matched)
         for match in _MOUTH_PAST.finditer(original):
