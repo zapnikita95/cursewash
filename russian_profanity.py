@@ -7,6 +7,7 @@ import re
 import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 
 PROFANITY_LEVELS = ('standard', 'extended')
 _level = ContextVar('profanity_level', default='standard')
@@ -66,7 +67,7 @@ _SAFE = re.compile(r'^(?:хлеб\w*|неб\w*|колеб\w*|тереб\w*|(?:у
 # «хер» substring, which would censor many neutral Russian words.
 _RU = re.compile(
     r'(?:^выеб[а-я]*$|хуй|ху[еяиюй]|пизд|пезд|пизж|пезж|бляд|блят|(?:у|вы|за|под|от|с)ъ?ебок|'
-    r'еб(?:а+т|ал|ан|ар|аш|ав|ош|ос|обо|ешь|ет|ете|ем|ит|ил|ись|ист|ище|уч|ут|н(?:ешь|ет|ем|ете|ут|усь|итесь|ул|у)|к|л|у|и|ы|ен)|(?:на|про|объ|разъ)ебщи[кц]|'
+    r'еб(?:а+т|ал|ан|ар|аш|ав|ош|ос|обо|ешь|ет|ете|ем|ит|ил|ись|ист|ище|уч|ут|н(?:ешь|ет|ем|ете|ут|усь|итесь|ул|у)|к|л|у|и|ы|ен)|^ебя$|(?:на|про|объ|разъ)ебщи[кц]|'
     r'долб[оа]еб|мудоеб|херо(?:грыз|плет|сос)|хрено(?:грыз|плет)|'
     r'херн[яеюи]|херов|херотень|^нахера$|^похер(?:ить|ил[аио]?|или|ю|ишь|ит|им|ите|ят)$|мудак|мудач|мудил|мудозвон|^муд(?:ень|ня|ню|нем|не|ни|ней|ням|нями|нях)$|гандон|гондон|манд[аыоуе]|шлюх|пидор|пидар|пидр|педик|педераст|пидераст|залуп|'
     r'охрен(?:ел|ев|еет|еть)|обосра|'
@@ -124,6 +125,31 @@ _EMPHATIC_ROOTS = (
 ))
 
 
+@lru_cache(maxsize=1)
+def _eb_emphatic_index():
+    """Index only complete verb forms, so repeated letters cannot invent roots."""
+    adjective = ('ий','его','ему','им','ем','ая','ей','ую','ее','ие','их','ими','ею')
+    direct = ('ать','у','ёшь','ёт','ём','ёте','ут','ал','ала','ало','али','и','ите',
+              'я','ав','авши', *('ущ'+e for e in adjective), *('авш'+e for e in adjective))
+    reflexive = ('аться','усь','ёшься','ётся','ёмся','ётесь','утся','ался','алась','алось',
+                 'ались','ись','итесь','авшись', *('ущ'+e+'ся' for e in adjective),
+                 *('авш'+e+'ся' for e in adjective))
+    habitual = ('ываться','ываюсь','ываешься','ывается','ываемся','ываетесь','ываются',
+                'ывался','ывалась','ывалось','ывались','ывайся','ывайтесь','ываясь','ывавшись',
+                *('ывающ'+e+'ся' for e in adjective),*('ывавш'+e+'ся' for e in adjective))
+    forms={'еб'+ending for ending in direct+reflexive}
+    for prefix in ('по','вы','отъ','до','за','на','про','съ','разъ','у','въ','подъ','пере'):
+        forms.update(prefix+'еб'+ending for ending in direct+reflexive+habitual)
+    index={}
+    exact=set()
+    for form in sorted(forms):
+        normalized=normalize_token(form)
+        exact.add(normalized)
+        collapsed=re.sub(r'(.)\1+',r'\1',normalized)
+        index.setdefault(collapsed,[]).append(form)
+    return exact,index
+
+
 def emphatic_profanity(token: str) -> str | None:
     """Reduce only a complete known obscene expression with repeated letters.
 
@@ -137,6 +163,12 @@ def emphatic_profanity(token: str) -> str | None:
     if any(value==canonical for canonical,_ in _EMPHATIC_ROOTS):return None
     for canonical,pattern in _EMPHATIC_ROOTS:
         if pattern.fullmatch(value):return canonical
+    exact,index=_eb_emphatic_index()
+    if value in exact:return None
+    candidates=index.get(re.sub(r'(.)\1+',r'\1',value),[])
+    # Do not confuse natural repeated letters with an elongated shorter form.
+    if len(candidates)==1 and len(value)>len(normalize_token(candidates[0])):
+        return candidates[0]
     return None
 _HULYA_SUBJECTS = {'я','мы','ты','вы','он','она','оно','они'}
 _HULA_PREPOSITIONS = {'о','об','обо','к','ко','по','при','в','во'}

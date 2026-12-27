@@ -670,7 +670,7 @@ def _participial_action(morph,token,lemma):
  """Inflect the replacement as a participle or gerund, including reflexives."""
  word=token.casefold().replace('ё','е')
  gerund=re.search(r'(?:авшись|ываясь|ывая|авши|ав)$',word)
- participle=re.search(r'(авш|ывавш|ущ|ывающ|анн)('+_ADJECTIVE_ENDING+r')(?:ся)?$',word)
+ participle=re.search(r'(авш|ывавш|ущ|ывающ|анн)('+_ADJECTIVE_ENDING+r'|ею|ою)(?:ся)?$',word)
  if not gerund and not participle:return None
  for base in morph.parse(lemma):
   if base.tag.POS!='INFN':continue
@@ -706,41 +706,39 @@ def _reflexive_action(token,prefix,suffix,morph):
   task=False
   governed=next((i for i,w in enumerate(after[:4]) if w in {'с','со','над'}),None)
   if governed is not None:
+   noun_found=False
    for following in after[governed+1:governed+5]:
     forms=morph.parse(following)
     # The first noun after the governed preposition determines the sense.
     nouns=[p for p in forms if p.tag.POS=='NOUN' and p.tag.case=='ablt']
     if nouns:
      task=all(p.tag.animacy=='inan' for p in nouns)
+     noun_found=True
      break
-   if after[governed]=='над' or after[governed+1:governed+2] in (['этим'],['этой']):task=True
+   if after[governed]=='над' or (not noun_found and after[governed+1:governed+2] in (['этим'],['этой'])):task=True
   if task:
    lemma='повозиться' if stem else 'возиться'
    return _participial_action(morph,token,lemma) or _inflect_action(morph,lemma,ending)
-  if not stem:
-   participle=re.fullmatch(r'(авш|ущ)('+_ADJECTIVE_ENDING+r')ся',ending)
-   if participle:return 'шпёх'+('авш' if participle[1]=='авш' else 'ающ')+participle[2]+'ся'
-   conversational={'аться':'шпёхаться','усь':'шпёхаюсь','ешься':'шпёхаешься','ется':'шпёхается',
-       'емся':'шпёхаемся','етесь':'шпёхаетесь','утся':'шпёхаются','ался':'шпёхался','алась':'шпёхалась',
-       'алось':'шпёхалось','ались':'шпёхались','ись':'шпёхайся','итесь':'шпёхайтесь'}
-   return conversational.get(ending)
-  conversational={'аться':'пошпёхаться','ался':'пошпёхался','алась':'пошпёхалась','алось':'пошпёхалось','ались':'пошпёхались'}
-  return conversational.get(ending)
+  return _colloquial_contact_form(ending,completed=bool(stem),reflexive=True)
  if not stem and not reflexive:
   # Standalone infinitives and exclamations have already been classified.
   nominal=_noun_intent(token,prefix,suffix,morph)
   if nominal and nominal[0]=='face':return None
-  if re.search(r'[а-яё]',prefix+suffix,re.I):
-   forms={'ать':'шпёхать','у':'шпёхаю','ешь':'шпёхаешь','ет':'шпёхает','ем':'шпёхаем','ете':'шпёхаете','ут':'шпёхают',
-          'ал':'шпёхал','ала':'шпёхала','ало':'шпёхало','али':'шпёхали','и':'шпёхай','ите':'шпёхайте'}
-   return forms.get(ending)
+  # The figurative phrase «ебать мозги» is about bothering someone.
+  if re.match(r'\s*(?:(?:мне|тебе|ему|ей|нам|вам|им)\s+)?мозг(?:и)?\b',suffix,re.I):
+   return _participial_action(morph,token,'морочить') or _inflect_action(morph,'морочить',ending)
+  # An impersonal construction with «это» and an affected person means
+  # concern, including the negative «меня это не ебёт».
+  if ending=='ет' and re.search(r'\b(?:меня|тебя|его|её|ее|нас|вас|их)\b',prefix,re.I) and re.search(r'\bэто\b',prefix+' '+suffix,re.I):
+   return 'волнует'
+  return _colloquial_contact_form(ending,completed=False,reflexive=False)
  if stem in ('от','отъ') and reflexive:lemma='отставать' if habitual else 'отстать'
  elif stem=='до' and reflexive:lemma='докапываться' if habitual else 'докопаться'
  elif stem in ('под','подъ') and not reflexive:lemma='подкалывать' if habitual else 'подколоть'
  elif stem in ('за','подза') and not reflexive:lemma='доставать' if habitual else 'достать'
  elif stem=='на' and reflexive:lemma='ошибаться' if habitual else 'ошибиться'
  elif stem=='на' and not reflexive:lemma='обманывать' if habitual else 'обмануть'
- elif stem=='про' and reflexive:lemma='оплошать'
+ elif stem=='про' and reflexive:lemma='ошибаться' if habitual else 'оплошать'
  elif stem=='про' and not reflexive:
   objects={p.normal_form for w in re.findall(r'[а-яё]+',suffix.casefold())[:3] for p in morph.parse(w) if p.tag.POS=='NOUN' and p.tag.case=='accs'}
   if objects&{'поезд','автобус','рейс','электричка','урок','лекция','занятие','встреча','экзамен','концерт'}:
@@ -749,12 +747,33 @@ def _reflexive_action(token,prefix,suffix,morph):
   else:lemma='терять' if habitual else 'потерять'
  elif stem=='за' and reflexive:lemma='уставать' if habitual else 'устать'
  elif stem in ('раз','разъ') and reflexive:lemma='разбиваться' if habitual else 'разбиться'
+ elif stem in ('раз','разъ') and not reflexive:
+  lemma='разбивать' if habitual else 'разбить'
  elif stem in ('с','съ'):lemma='смываться' if habitual else 'смыться'
  elif stem=='у' and reflexive:lemma='грохнуться'
  elif stem=='въ' and re.match(r'\s*в\s+',suffix):lemma='врезаться'
+ elif stem in ('у','въ') and not reflexive and re.match(r'\s*по\s+',suffix,re.I):
+  lemma='ударить'
  else:return None
  if habitual and ending in ('ывать','ываться'):return lemma
  return _participial_action(morph,token,lemma) or _inflect_action(morph,lemma,ending)
+
+
+def _colloquial_contact_form(ending, *, completed, reflexive):
+ """Keep the person, tense and grammatical endings of the contact verb."""
+ stem='пошпёх' if completed else 'шпёх'
+ participle=re.fullmatch(r'(авш|ущ)('+_ADJECTIVE_ENDING+r'|ею|ою)(ся)?',ending)
+ if participle and bool(participle[3])==reflexive:
+  return stem+('авш' if participle[1]=='авш' else 'ающ')+participle[2]+(participle[3] or '')
+ if reflexive:
+  forms={'аться':'аться','усь':'аюсь','ешься':'аешься','ется':'ается','емся':'аемся',
+         'етесь':'аетесь','утся':'аются','ался':'ался','алась':'алась','алось':'алось',
+         'ались':'ались','ись':'айся','итесь':'айтесь','авшись':'авшись'}
+ else:
+  forms={'ать':'ать','у':'аю','ешь':'аешь','ет':'ает','ем':'аем','ете':'аете','ут':'ают',
+         'ал':'ал','ала':'ала','ало':'ало','али':'али','и':'ай','ите':'айте','я':'ая','ав':'ав','авши':'авши'}
+ tail=forms.get(ending)
+ return stem+tail if tail else None
 
 
 def _praise_form(token,prefix,morph):

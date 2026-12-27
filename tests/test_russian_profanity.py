@@ -3,6 +3,11 @@ from russian_profanity import find_profanity, is_profanity, profanity_spans, use
 
 
 class RussianProfanityTests(unittest.TestCase):
+    def test_active_participle_and_gerund_elongation(self):
+        for source in ('ебя','ебааавшийся','ебууущегося','поебёёётся','доёёёёбывающийся','ебааавшись'):
+            self.assertEqual(profanity_spans(source),[(0,len(source))],source)
+        for source in ('тебя','тебяяяя','себя','себяяя','хлебааавшийся','колебавшийся'):
+            self.assertFalse(is_profanity(source),source)
     def test_new_reflexive_and_agent_forms(self):
         for source in ('ебётся','ебёёёётся','отъебиииись','наебщик','наёбщица','мудень','нахера','похерить'):
             with self.subTest(source=source):

@@ -132,7 +132,8 @@ def _known_checker():
    or bool(re.fullmatch(r'(?:по)?шп[её]ха(?:ть|ю|ешь|ет|ем|ете|ют|л[аио]?|й|йте)(?:ся|сь)?',word,re.I))
    or bool(re.fullmatch(r'пофигист(?:а|у|ом|е|ы|ов|ам|ами|ах)?',word,re.I))
    or bool(re.fullmatch(r'фигач(?:ить|у|ишь|ит|им|ите|ат|ил[аио]?|или|ь|ьте)',word,re.I))
-   or bool(re.fullmatch(r'(?:по)?шп[её]ха(?:ющ|вш)(?:ий|ая|ее|ие|ого|ой|ому|им|ими|их|ую|ем)(?:ся)?',word,re.I))
+   or bool(re.fullmatch(r'(?:по)?шп[её]ха(?:ющ|вш)(?:ий|ая|ее|ие|его|ей|ему|им|ими|их|ую|ем|ею)(?:ся)?',word,re.I))
+   or bool(re.fullmatch(r'(?:по)?шп[её]ха(?:я|в|вши|ясь|вшись)',word,re.I))
    or known(word))
  except (ImportError,RuntimeError,OSError):return None
 

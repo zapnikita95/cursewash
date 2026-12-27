@@ -17,6 +17,34 @@ def line(text, aliases=None):
 
 
 class LineSemanticTests(unittest.TestCase):
+    def test_contact_verb_complete_active_participle_declension(self):
+        endings=('ий','его','ему','им','ем','ая','ей','ую','ее','ие','их','ими','ею')
+        for source_stem,replacement_stem in (('ебущ','шпёхающ'),('ебавш','шпёхавш')):
+            for ending in endings:
+                for reflexive,context in (('', ' её'),('ся',' с ней')):
+                    source=source_stem+ending+reflexive+context
+                    expected=replacement_stem+ending+reflexive+context
+                    with self.subTest(source=source):
+                        result=plan_edits([line(source)],allow_model=False)[0]
+                        self.assertEqual(result['expected'],expected)
+                        self.assertFalse(result['unresolved'])
+
+    def test_contact_verb_gerunds_and_contextual_variants(self):
+        pairs=(('Ебя её','Шпёхая её'),('Ебавшись с ней','Шпёхавшись с ней'),
+               ('Ебавшись с задачей','Возившись с задачей'),('Поебусь с ней','Пошпёхаюсь с ней'),
+               ('Поебусь с задачей','Повожусь с задачей'),('ЕБУЩЕГОСЯ','ШПЁХАЮЩЕГОСЯ'),
+               ('ЕБЕТСЯ','ШПЁХАЕТСЯ'),('ебааавшийся','шпёёёхавшийся'),
+               ('Он ебётся с этим мужчиной','Он шпёхается с этим мужчиной'),
+               ('Он ебётся с этим принтером','Он возится с этим принтером'),
+               ('Меня это не ебёт','Меня это не волнует'),('Не еби мне мозги','Не морочь мне голову'),
+               ('Проёбывавшийся на экзамене','Ошибавшийся на экзамене'),
+               ('Оно ебало её','Оно шпёхало её'),('Ебало','Лицо'))
+        for source,expected in pairs:
+            with self.subTest(source=source):
+                result=plan_edits([line(source)],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+
     def test_reflexive_verbs_and_different_contexts(self):
         pairs = (
             ('Он с ней ебётся','Он с ней шпёхается'),
