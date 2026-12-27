@@ -1683,6 +1683,15 @@ def _display_polygon(source,box,default):
     return default
 
 
+def _display_line(text,polygon,confidence,source):
+    # The stretched recognizer supplies a complete line. Partition its
+    # confirmed outer bounds into individual glyph units so lexical spans
+    # retain usable geometry when the original detector split the letters.
+    units=[(char,confidence,_partition_polygon(polygon,i,len(text)))
+           for i,char in enumerate(text)]
+    return _make_line(text,polygon,confidence,units,source.width,source.height,1.,1.,'condensed_consensus')
+
+
 def _condensed_recheck_lines(lines, source):
     """Re-read very narrow display lettering at a more natural aspect ratio."""
     from PIL import Image
@@ -1708,8 +1717,7 @@ def _condensed_recheck_lines(lines, source):
         # vertical margin. Locate the band containing the vertical strokes.
         polygon=_display_polygon(source,line['box'],line['polygon'])
         confidence=min(score for _,score in reads)
-        repaired=_make_line(a,polygon,confidence,[(a,confidence,polygon)],
-                            source.width,source.height,1.,1.,'condensed_consensus')
+        repaired=_display_line(a,polygon,confidence,source)
         if repaired:
             repaired['uncertain']=True
             repaired['contextual_correction']='condensed_consensus'
@@ -1747,8 +1755,7 @@ def _recover_condensed_display(lines,source):
         if not any(b['confidence']>=.8 and _key(a['text'])==_key(b['text']) and
                    _overlap(a['box'],b['box'])>=.6 for b in reads[1]):continue
         polygon=_display_polygon(source,a['box'],a['polygon'])
-        row=_make_line(a['text'],polygon,a['confidence'],[(a['text'],a['confidence'],polygon)],
-                       source.width,source.height,1.,1.,'condensed_consensus')
+        row=_display_line(a['text'],polygon,a['confidence'],source)
         if row:row['uncertain']=True;recovered.append(row)
     if not recovered:return lines
     return [l for l in lines if not any(_overlap(l['box'],r['box'])>=.6 for r in recovered)]+recovered

@@ -250,6 +250,46 @@ class _CaptionTrack:
     mask: object
     checked: float
     count: int=0
+    kind: str='blur'
+
+
+def _caption_ink(pixels):
+    """Extract bright, locally contrasted lettering from a moving scene."""
+    import cv2
+    gray=cv2.cvtColor(np.asarray(pixels),cv2.COLOR_RGB2GRAY)
+    low=cv2.erode(gray,np.ones((5,5),np.uint8))
+    return ((gray>170)&(cv2.subtract(gray,low)>35)).astype(np.uint8)
+
+
+def _caption_overlay(track,crop):
+    """Carry a verified caption onto the current background when ink agrees."""
+    import cv2
+    raw=np.asarray(crop)
+    if track.mask is None or track.edited is None:return None
+    if _caption_similarity(track.source,crop):
+        out=raw.copy();out[track.mask]=track.edited[track.mask];return out
+    a=_caption_ink(track.source);b=_caption_ink(raw)
+    if min(int(a.sum()),int(b.sum()))<20:return None
+    kernel=np.ones((3,3),np.uint8)
+    ad=cv2.dilate(a,kernel);bd=cv2.dilate(b,kernel)
+    # Check every populated part of the line, so a changed letter cannot
+    # hide behind a high whole-caption score.
+    for aa,bb,aad,bbd in zip(*(np.array_split(x,8,axis=1) for x in (a,b,ad,bd))):
+        if min(int(aa.sum()),int(bb.sum()))<8:
+            if abs(int(aa.sum())-int(bb.sum()))>15:return None
+        elif min(float((aa*bbd).sum())/aa.sum(),float((bb*aad).sum())/bb.sum())<.90:return None
+    erase=cv2.dilate(b,np.ones((5,5),np.uint8))
+    if track.kind=='rewrite':
+        out=cv2.inpaint(raw,erase,3,cv2.INPAINT_TELEA)
+        new_ink=_caption_ink(track.edited)
+        new_ink &= cv2.dilate(track.mask.astype(np.uint8),np.ones((3,3),np.uint8))
+        if int(new_ink.sum())<12:return None
+        overlay=cv2.dilate(new_ink,np.ones((3,3),np.uint8)).astype(bool)
+        out[overlay]=track.edited[overlay]
+        return out
+    blurred=cv2.GaussianBlur(raw,(0,0),max(7.,raw.shape[0]*.20))
+    out=raw.copy();out[erase.astype(bool)]=blurred[erase.astype(bool)]
+    return out
 
 
 class _TrackedTextCensor:
@@ -267,9 +307,9 @@ class _TrackedTextCensor:
         for track in self.tracks:
             if track.mask is None:continue
             l,t,r,b=track.box
-            if not _caption_similarity(track.source,image.crop(track.box)):
-                return None
-            output[t:b,l:r][track.mask]=track.edited[track.mask]
+            carried=_caption_overlay(track,image.crop(track.box))
+            if carried is None:return None
+            output[t:b,l:r]=carried
             count+=track.count
         return output,count
 
@@ -318,7 +358,7 @@ class _TrackedTextCensor:
         return output,{'censored':matches,'rewritten':rewrites}
 
     def process(self,image,timestamp):
-        from line_ocr import recognize_crop
+        from line_ocr import recognize_crop, normalize_profanity
         from russian_profanity import is_profanity
         image=image.convert('RGB');raw=np.array(image)
         if self.last_raw is not None and np.array_equal(raw,self.last_raw):
@@ -352,7 +392,8 @@ class _TrackedTextCensor:
             match=None
             for old in sorted(unused,key=lambda t:_box_iou(t.box,box),reverse=True):
                 if (_box_iou(old.box,box)>=.55 and
-                    _caption_similarity(old.source,image.crop(old.box))):
+                    (_caption_similarity(old.source,image.crop(old.box)) or
+                     (old.mask is not None and _caption_overlay(old,image.crop(old.box)) is not None))):
                     match=old;box=old.box;crop=image.crop(box);break
             if match is not None and (match.mask is not None or timestamp-match.checked<5.0):
                 unused.remove(match)
@@ -363,7 +404,9 @@ class _TrackedTextCensor:
             try:text,confidence=recognize_crop(crop)
             except Exception:text,confidence='',0.
             self.stats['line_reads']+=1
-            risky=any(is_profanity(word) for word in text.split())
+            # Crop OCR can read Cyrillic «б» as 6. Use the same narrowly
+            # validated visual normalization as the image rewriter.
+            risky=any(is_profanity(word) for word in normalize_profanity(text).split())
             uncertain=confidence<.72 or not text.strip()
             # Context and word boundaries are resolved by the normal rewriter.
             if risky:rewrite_boxes.append(box)
@@ -391,11 +434,12 @@ class _TrackedTextCensor:
                 # Copy only the previously verified edit, leaving the current
                 # frame's background and other moving objects untouched.
                 mask=track.mask
-                if mask.shape==output[t:b,l:r].shape[:2]:
-                    output[t:b,l:r][mask]=track.edited[mask]
+                carried=_caption_overlay(track,image.crop(box))
+                if mask.shape==output[t:b,l:r].shape[:2] and carried is not None:
+                    output[t:b,l:r]=carried
                     total+=track.count
                     next_tracks.append(_CaptionTrack(box,track.source,track.text,track.confidence,
-                                                     track.edited,mask,track.checked,track.count))
+                                                     track.edited,mask,track.checked,track.count,track.kind))
                     continue
             # The renderer may extend beyond the detector's tight polygon.
             # Carry the complete edit, including its outline, into later frames.
@@ -408,18 +452,21 @@ class _TrackedTextCensor:
             mask=changed[t:b,l:r].copy()
             count=sum(1 for item in report.get('censored',[]) if isinstance(item,dict)
                       and item.get('box') and _box_iou(box,item['box'])>0)
+            kind='rewrite' if any(item.get('box') and _box_iou(box,item['box'])>0
+                       for item in report.get('rewritten',[]) if isinstance(item,dict)) else 'blur'
             total+=count
             next_tracks.append(_CaptionTrack(box,image.crop(box),track.text,track.confidence,
                                              output[t:b,l:r].copy() if mask.any() else None,
-                                             mask if mask.any() else None,track.checked,count))
+                                             mask if mask.any() else None,track.checked,count,kind))
         # A detector may miss a stable caption for one frame. Keep its edit
         # only when the original pixels still corroborate the old line.
         for track in unused:
             if track.mask is None or any(_box_iou(track.box,box)>.3 for box,_,_ in tracks):
                 continue
             l,t,r,b=track.box
-            if _caption_similarity(track.source,image.crop(track.box)):
-                output[t:b,l:r][track.mask]=track.edited[track.mask]
+            carried=_caption_overlay(track,image.crop(track.box))
+            if carried is not None:
+                output[t:b,l:r]=carried
                 total+=track.count
                 next_tracks.append(track)
         # Full OCR can find a target missed by the fast detector. Preserve
@@ -447,23 +494,46 @@ def censor_video_text(source,destination,*,frame_censor=censor_image,progress=No
             outgoing.time_base=incoming.time_base
             outgoing.codec_context.time_base=incoming.time_base
             seen=0
+            from collections import deque
+            pending=deque()
+            # Keep a short pre-roll so a newly verified caption can also be
+            # applied to its first visible frames. Bound decoded RGB storage.
+            delay=min(16,max(1,(64*1024*1024)//max(1,incoming.width*incoming.height*6)))
+            def encode(pixels,pts,time_base):
+                processed=av.VideoFrame.from_ndarray(pixels,format='rgb24')
+                processed.pts=pts;processed.time_base=time_base
+                for packet in outgoing.encode(processed):output_video.mux(packet)
             for frame in input_video.decode(incoming):
                 if frame.pts is None or seen>=count:raise RuntimeError('Не удалось сохранить время кадра')
                 if temporal is not None:
-                    pixels,number=temporal.process(frame.to_image(),times[seen])
+                    original=frame.to_image().convert('RGB')
+                    pixels,number=temporal.process(original,times[seen])
                     found+=number
-                    processed=av.VideoFrame.from_ndarray(pixels,format='rgb24')
+                    for track in temporal.tracks:
+                        if track.mask is None or track.checked!=times[seen]:continue
+                        l,t,r,b=track.box
+                        for prior in reversed(pending):
+                            crop=prior[0].crop(track.box)
+                            carried=_caption_overlay(track,crop)
+                            if carried is None:break
+                            if np.array_equal(prior[1][t:b,l:r],np.asarray(crop)):
+                                prior[1][t:b,l:r]=carried
+                                found+=track.count
+                    pending.append((original,pixels,frame.pts,frame.time_base))
+                    if len(pending)>delay:
+                        _,data,pts,base=pending.popleft();encode(data,pts,base)
                 else:
                     frame.to_image().save(srcframe)
                     if dstframe.exists():dstframe.unlink()
                     result=frame_censor(srcframe,dstframe)
                     if not dstframe.is_file():raise RuntimeError('Один из кадров не обработан')
                     found+=len(result.get('censored',[]))
-                    with Image.open(dstframe) as image: processed=av.VideoFrame.from_image(image.convert('RGB'))
-                processed.pts=frame.pts;processed.time_base=frame.time_base
-                for packet in outgoing.encode(processed):output_video.mux(packet)
+                    with Image.open(dstframe) as image: pixels=np.array(image.convert('RGB'))
+                    encode(pixels,frame.pts,frame.time_base)
                 seen+=1
                 if progress:progress(seen,count)
+            while pending:
+                _,data,pts,base=pending.popleft();encode(data,pts,base)
             for packet in outgoing.encode():output_video.mux(packet)
         if seen!=count:raise RuntimeError('Не все кадры видео обработаны')
         run(['ffmpeg','-hide_banner','-loglevel','error','-nostdin','-y','-i',str(silent),'-i',str(source),'-map','0:v:0','-map','1:a?','-map_metadata','1','-c:v','copy','-c:a','copy',str(stage)],timeout=1200)

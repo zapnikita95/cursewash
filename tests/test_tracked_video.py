@@ -3,11 +3,41 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
-from PIL import Image, ImageDraw
-from video_text import _TrackedTextCensor, _caption_similarity, _video_scene_cut, censor_video_combined
+from PIL import Image, ImageDraw, ImageFont
+from video_text import (_TrackedTextCensor, _CaptionTrack, _caption_overlay,
+                        _caption_similarity, _video_scene_cut, censor_video_combined)
 
 
 class TrackedVideoTests(unittest.TestCase):
+    def test_visual_six_in_short_cyrillic_caption_triggers_rewrite(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td);im=Image.new('RGB',(160,100),'white');box=(15,15,65,40)
+            def rewrite(image,boxes):
+                return np.array(image),{'censored':[]}
+            with patch('video_text._detect_caption_boxes',return_value=[box]), \
+                 patch('line_ocr.recognize_crop',return_value=('6ля.',.81)), \
+                 patch.object(_TrackedTextCensor,'_rewrite_regions',side_effect=rewrite) as full:
+                _TrackedTextCensor(p/'s.png',p/'d.png').process(im,0)
+                full.assert_called_once()
+
+    def test_caption_ink_tracks_moving_background_and_rejects_changed_text(self):
+        font=ImageFont.truetype('arial.ttf',30)
+        def frame(background, text):
+            im=Image.new('RGB',(240,55),background)
+            ImageDraw.Draw(im).text((8,6),text,font=font,fill='white',stroke_width=2,stroke_fill='black')
+            return im
+        first=frame((15,30,45),'БОЛВАН')
+        second=frame((80,35,20),'БОЛВАН')
+        changed=frame((80,35,20),'ДРУГОЕ')
+        mask=np.zeros((55,240),dtype=bool);mask[10:40,10:80]=True
+        edited=np.asarray(first).copy();edited[mask]=[180,0,0]
+        track=_CaptionTrack((0,0,240,55),first,'болван',.99,edited,mask,0,1)
+        with patch('video_text._caption_similarity',return_value=False):
+            result=_caption_overlay(track,second)
+            self.assertIsNotNone(result)
+            self.assertFalse(np.array_equal(result,np.asarray(second)))
+            self.assertIsNone(_caption_overlay(track,changed))
+
     def test_scene_cut_invalidates_between_scan_overlay(self):
         a=np.zeros((100,100,3),dtype=np.uint8)
         b=np.full_like(a,255)

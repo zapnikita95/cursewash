@@ -14,6 +14,7 @@ class CondensedOCRTests(unittest.TestCase):
             repaired=_condensed_recheck_lines([line],image)[0]
         self.assertEqual(repaired['text'],'ДА ПОЕБАТЬ МНЕ')
         self.assertTrue(any(word['profane'] for word in repaired['words']))
+        self.assertTrue(all(word['box'] and word['geometry_complete'] for word in repaired['words']))
         with patch('line_ocr.recognize_crop',side_effect=[('ДА ПОЕБАТЬ МНЕ',.96),('ДА ПОБЕЖАТЬ МНЕ',.95)]):
             self.assertIs(_condensed_recheck_lines([line],image)[0],line)
 
