@@ -33,6 +33,25 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_complete_verbs_survive_internal_gaps_and_mixed_glyphs(self):
+        from line_semantic import plan_edits
+        for text, spaced, raw, normalized, expected in (
+            ('Ага, ебланите', 'Ага, ебл аните', 'ебланите', 'ебланите', 'Ага, филоните'),
+            ('МАТЧА ЛАТТЕ ХУЯRИТЬ', 'МАТЧА ЛАТТЕ ХУЯRИТЬ', 'ХУЯRИТЬ', 'хуярить',
+             'МАТЧА ЛАТТЕ ПОПИВАТЬ'),
+        ):
+            with self.subTest(text=text):
+                row=sample(text, units(spaced))
+                word,=[w for w in row['words'] if w['profane']]
+                self.assertEqual((word['text'],word['normalized']),(raw,normalized))
+                self.assertEqual((word['start'],word['end']),(text.index(raw),len(text)))
+                result=plan_edits([row],allow_model=False)[0]
+                self.assertEqual(result['expected'],expected)
+                self.assertFalse(result['unresolved'])
+        for text in ('ЛАТТЕ RАФ', 'RUBY', 'Белая сука кормила щенков'):
+            self.assertFalse(any(w['profane'] for w in sample(text)['words']))
+            self.assertFalse(is_profanity(text))
+
     def test_decorative_cyrillic_initial_needs_two_direct_reads_and_independent_suffix(self):
         source=Image.new('RGB',(500,300),'pink')
         for alias in ('Тиздец','Лиздец'):

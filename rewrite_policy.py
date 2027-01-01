@@ -389,7 +389,7 @@ _SINGLE_HIT_LEMMAS={'ударить','врезать','огреть','двину
 _BEATING_LEMMAS={'побить','избить','отлупить','отдубасить','отколошматить','взгреть','всыпать'}
 _MOTION_DESTINATIONS={'домой','отсюда','оттуда','туда','сюда','назад','прочь','подальше','наверх','вниз','вперед','вперёд'}
 _DRINK_OBJECTS={'кофе','кофейку','чаю','чай','пива','водки','стопку','рюмку'}
-_SPEECH_OBJECTS={'слово','фразу','шутку','правду'}
+_SPEECH_OBJECTS={'слово','фразу','шутку','правду','лишнего'}
 _FUTURE_ENDINGS={
  'у':{'sing','1per'},'ешь':{'sing','2per'},'ет':{'sing','3per'},
  'ем':{'plur','1per'},'ете':{'plur','2per'},'ут':{'plur','3per'},
@@ -690,6 +690,68 @@ def _participial_action(morph,token,lemma):
  return None
 
 
+def _slang_action(word,prefix,suffix,morph):
+ """Resolve a verb before the matching noun stem or generic action."""
+ match=re.fullmatch(r'(еблан|хуяр|хуяч|ебаш)(ить|ю|у|ишь|ит|им|ите|ят|ат|ил[аои]?|ь|ьте)',word)
+ if not match:return None
+ stem,ending=match.groups()
+ # «вы ...ите» is indicative here. The imperative ends in -ь(те).
+ ending={'ить':'ать','ите':'ете','ат':'ут','ь':'и','ьте':'ите'}.get(ending,ending)
+ if ending.startswith('ил'):ending='ал'+ending[2:]
+ if stem=='еблан':
+  return _inflect_action(morph,'филонить',ending)
+ left=re.split(r'[.!?;…:,\n]',prefix.casefold())[-1]
+ right=re.split(r'[.!?;…:,\n]',suffix.casefold())[0]
+ # Stay beside the object. A drink in another sentence is not evidence.
+ for stem_group,lemma in (
+    (r'кофе|какао|латте|капучино|матч[ау]|эспрессо|чай|воду|пиво|сок|лимонад|компот|водку','попивать'),
+    (r'музыку|музон|треки|песни','гонять')):
+  obj=re.search(r'\b(?:'+stem_group+r')\s*$',left)
+  if obj:
+   # «после кофе», «под музыку» are not direct objects.
+   preceding=re.findall(r'[а-яё]+',left[:obj.start()])
+   if preceding and any(p.tag.POS=='PREP' for p in morph.parse(preceding[-1])):
+    obj=None
+  if obj or re.match(r'\s*(?:'+stem_group+r')\b',right):
+   return _inflect_action(morph,lemma,ending)
+ return None
+
+
+def _near_subject(prefix,suffix,morph,subjects):
+ """Only consider a nearby nominative in the same clause, in either word order."""
+ left=re.split(r'[.!?;…:,\n]',prefix.casefold())[-1]
+ right=re.split(r'[.!?;…:,\n]',suffix.casefold())[0]
+ for words in (re.findall(r'[а-яё]+',left)[::-1],re.findall(r'[а-яё]+',right)):
+  for w in words[:3]:
+   if w in {'опять','снова','уже','вдруг','тоже','теперь','вчера','сегодня','сейчас'}:continue
+   forms=morph.parse(w)
+   for p in forms:
+    if p.normal_form in subjects and p.tag.POS=='NOUN' and p.tag.case=='nomn':
+     return subjects[p.normal_form]
+   if not any(p.tag.POS=='ADJF' and p.tag.case=='nomn' for p in forms):break
+ return None
+
+
+def _short_reflexive_action(ending,prefix,suffix,morph):
+ """Distinguish a physical fall, equipment failure and a startled reaction."""
+ left=re.split(r'[.!?;…:,\n]',prefix.casefold())[-1]
+ right=re.split(r'[.!?;…:,\n]',suffix.casefold())[0]
+ clause=(left+' '+right).replace('ё','е')
+ if re.search(r'\b(?:на (?:\w+ ){0,2}(?:льду|гололеде|лестнице|катке|ступеньках|повороте|самокате|велосипеде)|'
+              r'с (?:\w+ ){0,2}(?:велосипеда|лестницы|самоката|крыши|дерева|мотоцикла|дивана))\b',clause):
+  lemma='упасть'
+ elif re.search(r'\b(?:от|с) (?:\w+ ){0,2}(?:цен|цены|удивления|шока|новости|новостей|восторга|ужаса)\b',clause):
+  lemma='обалдеть'
+ else:
+  devices={'ноутбук','телефон','смартфон','компьютер','сервер','сайт','интернет','роутер','машина','программа',
+           'принтер','монитор','планшет','телевизор','холодильник','двигатель','приложение'}
+  lemma=_near_subject(prefix,suffix,morph,dict.fromkeys(devices,'сломаться'))
+ if not lemma:return None
+ # Reuse the existing agreement mapper for -нулся/-нулась/-нусь/-нёшься…
+ regular=re.sub(r'^у(?=л|ться)','а',ending[1:])
+ return _inflect_action(morph,lemma,regular)
+
+
 def _reflexive_action(token,prefix,suffix,morph):
  """Resolve common contextual verb families before the generic model gate."""
  word=token.casefold().replace('ё','е')
@@ -699,6 +761,8 @@ def _reflexive_action(token,prefix,suffix,morph):
  stem=match['prefix'] or ''; ending=match['ending']
  reflexive=ending.endswith(('ся','сь'))
  habitual=ending.startswith('ыва')
+ if stem in ('','на') and re.fullmatch(r'н(?:уться|улся|ул[аои]сь|усь|ешься|ется|емся|етесь|утся)',ending):
+  return _short_reflexive_action(ending,prefix,suffix,morph)
  # "с задачей" and "над проектом" denote effort; an animate partner
  # or a standalone reflexive denotes the colloquial intimate action.
  if stem in ('','по') and reflexive:
@@ -741,7 +805,7 @@ def _reflexive_action(token,prefix,suffix,morph):
  elif stem=='про' and reflexive:lemma='ошибаться' if habitual else 'оплошать'
  elif stem=='про' and not reflexive:
   objects={p.normal_form for w in re.findall(r'[а-яё]+',suffix.casefold())[:3] for p in morph.parse(w) if p.tag.POS=='NOUN' and p.tag.case=='accs'}
-  if objects&{'поезд','автобус','рейс','электричка','урок','лекция','занятие','встреча','экзамен','концерт'}:
+  if objects&{'поезд','автобус','рейс','электричка','урок','лекция','занятие','встреча','экзамен','концерт','дедлайн'}:
    lemma='пропускать' if habitual else 'пропустить'
   elif objects&{'шанс','возможность','момент'}:lemma='упускать' if habitual else 'упустить'
   else:lemma='терять' if habitual else 'потерять'
@@ -751,6 +815,10 @@ def _reflexive_action(token,prefix,suffix,morph):
   lemma='разбивать' if habitual else 'разбить'
  elif stem in ('с','съ'):lemma='смываться' if habitual else 'смыться'
  elif stem=='у' and reflexive:lemma='грохнуться'
+ elif stem=='въ' and habitual and not reflexive and re.match(
+     r'\s*(?:за\s+(?:еду|копейки|зарплату|деньги|двоих|троих)|на\s+(?:заводе|стройке|работе|смене)|'
+     r'по\s+(?:выходным|ночам|\d+\s+часов)|с\s+утра|весь\s+день|без\s+выходных)\b',suffix,re.I):
+  lemma='пахать'
  elif stem=='въ' and re.match(r'\s*в\s+',suffix):lemma='врезаться'
  elif stem in ('у','въ') and not reflexive and re.match(r'\s*по\s+',suffix,re.I):
   lemma='ударить'
@@ -1125,6 +1193,12 @@ def _discourse_contract(word,prefix,suffix,morph):
   return 'interjection_semantic_class',{'блин','капец','боже','е-мое','елки-палки','черт','вот же','ох','ай','ой','же'},preferred
  if word in {'пизде','жопе','заднице'} and before and before[-1] in {'в','во'}:
   return 'trouble_semantic_class',{'беде','затруднении','бедственном положении','тупике'},'беде'
+ if word=='пизда' and before and not after:
+  # Bare dative phrase as the affected party. Genitive/locative readings
+  # after a preposition must not trigger the catastrophic sense.
+  if (any(p.tag.POS=='NOUN' and p.tag.case=='datv' for p in morph.parse(before[-1]))
+      and all(any(p.tag.POS=='ADJF' and p.tag.case=='datv' for p in morph.parse(w)) for w in before[:-1])):
+   return 'catastrophe_semantic_class',{'конец','капец'},'конец'
  if word in {'пиздец','пездец'} or (word=='пизда' and not before and not after):
   default=('капец' if not before or (after and after[0]=='как') else
            'конец' if before[-1] in {'мне','тебе','ему','ей','нам','вам','им','всем'} else 'кошмар')
@@ -1132,6 +1206,37 @@ def _discourse_contract(word,prefix,suffix,morph):
  if re.fullmatch(r'еба+ть',word) and ((after and after[0] in {'как','сколько','что','какой','какая','какое','какие'})
       or (not before and (not after or after[0] in {'я','мы','ты','вы','он','она','они'}))):
   return 'surprise_interjection_semantic_class',{'ого','офигеть','обалдеть','ничего себе'},'ого' if after else 'офигеть'
+ return None
+
+
+def _transitive_action(word,prefix,suffix,morph):
+ """Resolve theft or a blow only when the direct object supports that reading."""
+ right=re.split(r'[.!?;…:,\n]',suffix.casefold())[0]
+ words=re.findall(r'[а-яё]+',right)
+ ending=re.sub(r'^и(?=ть|л)','а',word[4:])
+ if ending=='ите' and re.search(r'\bвы\s*$',prefix,re.I):ending='ете'
+ if re.match(r'\s*(?:(?:мне|нам|ему|ей|им|тебе|вам)\s+)?(?:про|о|об|обо)\s+',right):
+  # A topic can mention an item without making it an object of theft.
+  return _inflect_action(morph,'врать',ending)
+ # An accusative pronoun can itself be the object or a possessive modifier.
+ # Do not read «её сумку» as a person being hit.
+ possessive={'его','ее','её','их'}
+ stolen={'товар','кошелёк','сумка','деньга','кошелек','ключ','вещь','телефон','еда','продукт','зарплата'}
+ for i,w in enumerate(words[:4]):
+  forms=[p for p in morph.parse(w) if p.tag.case=='accs']
+  if w in possessive and i+1<len(words) and any(
+      p.tag.case=='accs' and p.tag.POS in {'ADJF','NOUN'} for p in morph.parse(words[i+1])):
+   continue
+  if any(p.tag.POS=='NPRO' or (p.tag.POS=='NOUN' and p.tag.animacy=='anim') for p in forms):
+   return _inflect_action(morph,'бить',ending)
+  if any(p.tag.POS=='NOUN' and p.normal_form in stolen for p in forms):
+   return _inflect_action(morph,'красть',ending)
+  if not any(p.tag.POS=='ADJF' for p in forms):break
+ if re.search(r'\b(?:из магазина|из кармана|из кассы|чуж[а-яё]+|товар|кошел[её]к)\b',right):
+  return _inflect_action(morph,'красть',ending)
+ if re.fullmatch(r'\s*(?:меня|тебя|нас|вас)\s*',prefix,re.I) and words and any(
+     p.tag.POS=='NOUN' and p.tag.case=='nomn' and p.tag.animacy=='anim' for p in morph.parse(words[0])):
+  return _inflect_action(morph,'бить',ending)
  return None
 
 
@@ -1148,6 +1253,12 @@ def _contextual_fallback(source,token,start,morph):
  after=following.group(1).casefold() if following else ''
  bare=not re.search(r'[а-яёa-z0-9]',prefix+suffix,re.I)
  word=emphatic_profanity(token) or token.casefold().replace('ё','е')
+ slang=_slang_action(word,prefix,suffix,morph)
+ if slang:return slang
+ if word=='сука' and not prefix.strip() and re.match(r'\s*[,!]\s*(?:я|мы|опять|снова|ну|как же)\b',suffix,re.I):
+  return 'блин'
+ if word=='пиздеть' and before in {'хватит','перестань','прекрати'} and re.match(r'\W*(?:пора|давай(?:те)?|за работу|дело)\b',suffix,re.I):
+  return 'болтать'
  contract=_discourse_contract(word,prefix,suffix,morph)
  if contract:return contract[2]
  vyeb=_vyeb_replacement(word,suffix)
@@ -1159,6 +1270,7 @@ def _contextual_fallback(source,token,start,morph):
  if re.fullmatch(r'зап[ие]зд(?:елся|елась|елось|елись)',word):
   return 'заболтал'+word[8:]
  if word=='хуевенько':return 'плоховато'
+ if word in {'хуевее','хуевей'}:return 'хуже'
  if word=='пиздос':return 'кошмар'
  if word=='пиздюля':return 'затрещина'
  if re.fullmatch(r'п[ие]здюшк(?:а|и|е|у|ой|ою|ам|ами|ах)',word):
@@ -1207,8 +1319,15 @@ def _contextual_fallback(source,token,start,morph):
   return 'фигач'+{'ю':'у','ят':'ат'}.get(ending,ending)
  if word.startswith('ебаш') and re.match(r'\s*по\s+(?:враг|противник|мишен)',suffix,re.I):
   return _inflect_action(morph,'бить',{'ить':'ать','ит':'ет','ишь':'ешь','им':'ем','ите':'ете','ат':'ут','у':'у','ил':'ал','ила':'ала','или':'али'}.get(word[4:],''))
- if re.fullmatch(r'п[ие]зд(?:ит|ишь|им|ите|ят|ил[аио]?|или)',word) and re.search(r'\b(?:из магазина|из кармана|из кассы|чуж[а-яё]+|товар|кошел[её]к)\b',suffix,re.I):
-  return _inflect_action(morph,'красть',{'ит':'ет','ишь':'ешь','им':'ем','ите':'ете','ят':'ут','ил':'ал','ила':'ала','ило':'ало','или':'али'}.get(word[4:],''))
+ if re.fullmatch(r'ебаш(?:ит|ат|ил[аио]?)',word):
+  lemma=_near_subject(prefix,suffix,morph,{'снег':'валить','дождь':'лить','ливень':'лить','град':'сыпать',
+             'музыка':'греметь','бас':'греметь','колонка':'греметь','динамик':'греметь'})
+  if lemma:
+   ending={'ит':'ет','ат':'ут'}.get(word[4:],'ал'+word[6:])
+   return _inflect_action(morph,lemma,ending)
+ if re.fullmatch(r'п[ие]зд(?:ить|и|ите|ит|ишь|им|ят|ил[аои]?)',word):
+  transitive=_transitive_action(word,prefix,suffix,morph)
+  if transitive:return transitive
  non_attack=_non_attack_verb_intent(word,suffix,morph)
  if non_attack:return _non_attack_fallback(non_attack,morph)
  if word in {'срать','насрать'}:

@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,22 @@ from PIL import Image, ImageDraw, ImageFont
 
 from line_style import LinePlane, fonts, infer_style, render_span, _warp_rgba
 from line_ocr import is_available
+
+
+class ShadowProfileTests(unittest.TestCase):
+    def test_only_gradual_fade_is_a_soft_shadow(self):
+        from line_style import _soft_shadow
+        ink=np.zeros((64,128),np.uint8)
+        ink[12:52,45:63]=1
+        distance=cv2.distanceTransform(1-ink,cv2.DIST_L2,5)
+        rgba=np.full((*ink.shape,4),255,np.uint8)
+        plane=SimpleNamespace(original=rgba,valid=np.ones(ink.shape,bool))
+        def detect(gray):
+            rgba[:,:,:3]=np.minimum(gray,255)[:,:,None]
+            return _soft_shadow(plane,ink,(245,245,245),7,(90,90,90))
+        self.assertTrue(detect(78+10*distance))
+        self.assertFalse(detect(np.full_like(distance,90)))
+        self.assertFalse(detect(np.where(distance<5,90,200)))
 
 
 def caption():

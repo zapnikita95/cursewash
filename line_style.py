@@ -945,6 +945,26 @@ def _outline(plane, mask, ink_color):
     return width,_outline_refined_color(plane,ink,color,width,ink_color,distance)
 
 
+def _soft_shadow(plane, mask, fill, width, color):
+    """Distinguish a diffuse dark halo from a flat, opaque stroke."""
+    if width < 4 or color is None or min(fill) < 205 or not 50 < np.mean(color) < 165:
+        return False
+    ink=mask>0
+    distance=cv2.distanceTransform((~ink).astype(np.uint8),cv2.DIST_L2,5)
+    valid=plane.valid & (plane.original[:,:,3]>235)
+    gray=cv2.cvtColor(plane.original[:,:,:3],cv2.COLOR_RGB2GRAY)
+    # A hard outline stays nearly flat until its outer edge, a shadow
+    # fades progressively within the measured radius.
+    profile=[]
+    for r in range(2,width+1):
+        band=gray[valid & (distance>r-.6) & (distance<=r+.4)]
+        if len(band)<20:return False
+        profile.append(float(np.median(band)))
+    steps=np.diff(profile)
+    return bool(profile[-1]-profile[0]>18 and np.min(steps)>=-5
+                and np.max(steps)<.74*(profile[-1]-profile[0]))
+
+
 def _letter_band(core):
     """Keep the repeated baseline and discard isolated artwork/timestamp ink."""
     count,labels,stats,_=cv2.connectedComponentsWithStats(core,8)
@@ -1425,6 +1445,7 @@ def infer_style(plane, preferred=None, reference_fill=None, reuse=None):
             if typeface==calligraphic:weight_delta=0.
         return {'font':typeface,'score':float(rank),'stretch':float(deformation),'mask':ink_mask,
                 'fill':fill,'stroke':stroke,'outline':outline,
+                'soft_shadow':_soft_shadow(plane,ink_mask,fill,stroke,outline),
                 'artwork_mask_refined':artwork_mask_refined,'side_bounds':side_bounds,
                 'texture_kind':texture_kind,'ink_profile':source_ink,
                 'shear':shear,'boldness':weight_delta*.48,'uppercase':uppercase,
@@ -1976,6 +1997,10 @@ def render_span(plane, current, style, start, end, replacement):
         left_limit,right_limit=_line_room(plane,(l,t,r,b),(lx,ly,rx,by),core,stroke)
     else:
         left_limit,right_limit=lx,rx
+        if start>0 and plane.line['text'][start-1].isspace() and style.get('soft_shadow'):
+            # A blurred shadow broadens the measured ink region. Keep a
+            # visible gap even when the new word needs all available room.
+            left_limit=min(rx-3,max(lx,round(old_h*.27)))
     available=max(3,right_limit-left_limit)
     initial_height=new_shape.shape[0]*scale
     if height_first:
@@ -2051,6 +2076,10 @@ def render_span(plane, current, style, start, end, replacement):
         return None
     template=cv2.resize(new_shape,(target_w,target_h),interpolation=cv2.INTER_AREA)
     weight_delta=style.get('weight_delta_em',0.)*effective_scale
+    # A shadow can make the bright core measure too thin. Avoid eroding
+    # narrow stems a second time when the span was already compressed.
+    if style.get('soft_shadow') and target_w < .9*natural*fit_scale:
+        weight_delta=max(0.,weight_delta)
     layer=np.zeros(core.shape,dtype=np.uint8)
     layer[y:y+target_h,x:x+target_w]=template
     if abs(weight_delta)>=1/6:
@@ -2062,8 +2091,13 @@ def render_span(plane, current, style, start, end, replacement):
         layer=_brush_texture(layer,style.get('ink_profile'),replacement)
     outline=np.zeros_like(layer)
     if stroke and style['outline']:
-        kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*stroke+1,2*stroke+1))
+        soft=style.get('soft_shadow',False)
+        radius=max(1,round(stroke*.4)) if soft else stroke
+        kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*radius+1,2*radius+1))
         outline=cv2.dilate(layer,kernel)
+        if soft:
+            outline=cv2.GaussianBlur(outline,(0,0),sigmaX=max(.7,stroke*.48))
+            outline=cv2.convertScaleAbs(outline,alpha=.83)
     extrusion=np.zeros_like(layer)
     shade=None
     extrusion_offset=None
@@ -2115,6 +2149,7 @@ def render_span(plane, current, style, start, end, replacement):
                     weight_delta_px=round(weight_delta,3),weight_references=style.get('weight_references',0),
                     final_weight_delta_px=round(final_weight_delta,3))
     evidence['texture_kind']=style.get('texture_kind','standard')
+    evidence['soft_shadow']=bool(style.get('soft_shadow',False))
     evidence['plane_span']=[int(l),int(t),int(r),int(b)]
     actual_ink=tight(layer)
     new_coords=actual_ink[1] if actual_ink is not None else (x,y,x+target_w,y+target_h)

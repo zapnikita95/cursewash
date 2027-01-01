@@ -38,6 +38,25 @@ def fixture():
 
 
 class UncertainArtworkPreservationTests(unittest.TestCase):
+    def test_missing_space_requires_exact_caption_crop_and_untouched_neighbour(self):
+        source,plane,_,plan,_=fixture()
+        evidence={'plane_new_ink':[20,30,160,80],'plane_span':[20,30,160,80]}
+        rendered=[(plan['edits'][0],evidence)]
+        def verify(text='ДУРАКА',score=.96,crop=('ДУРАК',.96),profane=False,image=source):
+            reads=[dict(text=text,confidence=score,profane=profane,engine='cyrillic')]
+            with patch.object(pipeline,'recognize_crop',return_value=crop):
+                return pipeline._verify_preserved_spans(plane,source,image,rendered,reads)
+
+        self.assertTrue(verify())
+        self.assertFalse(verify(text='ДУРАКИ'))
+        self.assertFalse(verify(score=.84))
+        self.assertFalse(verify(crop=('ДУРАК',.84)))
+        self.assertFalse(verify(crop=('ДУРА',.99)))
+        self.assertFalse(verify(profane=True))
+        changed=source.copy()
+        changed.putpixel((219,50),(255,0,0,255))
+        self.assertFalse(verify(image=changed))
+
     def test_lowercase_proper_name_read_does_not_authorize_rewriting_clean_text(self):
         word={'text':'теде','start':9,'end':13,'confidence':.839,'profane':False}
         line={'text':'но еблет теде','words':[word],'uncertain':True}

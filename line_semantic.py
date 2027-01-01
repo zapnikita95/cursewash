@@ -15,12 +15,17 @@ from rewrite_policy import (
     _noun_intent, _noun_inflected, _attack_intent, _attack_fallback,
     _is_blya_interjection, _partial_final_blya, _split_merged_token, _discourse_contract, model_semantic_supported,
 )
-from russian_profanity import emphatic_profanity, profanity_spans
+from russian_profanity import emphatic_profanity, literal_dog_noun, profanity_spans
 
 
 # These are standalone speech acts, not literal actions.  Their meaning spans
 # the complete utterance, so retaining the surrounding words would be wrong.
 _EXCLAMATIONS = (
+    # A stand-alone invitation can stay equally unspecific about the action.
+    # Never apply this to a statement or discard an explicit object.
+    (re.compile(r'\s*(?:[её]башим|хуярим|хуячим)\s*\?[!?…]*\s*', re.I), 'Погнали'),
+    (re.compile(r'\s*(?:ну\s+)?(?:ч[её]|что)\s*,?\s+(?:[её]бан[её]м|[её]башим|хуярим|хуячим)\s*\?[!?…]*\s*', re.I),
+     'Ну что, давай'),
     (re.compile(r'\s*в\s+рот\s+(?:(?:его|её|ее|их|тебя|меня)\s+)?[её]бать\s*[!?….,]*\s*', re.I),
      'Да что ж такое'),
     (re.compile(r'\s*[её]бать\s+копать\s*[!?….,]*\s*', re.I), 'Вот это да'),
@@ -247,6 +252,8 @@ def _canonical_text(line):
         if previous == start and start > 0 and text[start-1].isalnum() and text[start].isalnum():
             prefix = ' '
         original = text[start:end]
+        if word.get('profane') and literal_dog_noun(text,start,end):
+            word=dict(word,profane=False)
         canonical = original
         if not word.get('profane') and word.get('contextual_correction') in {'pronoun_particle','pronoun_visual_consensus'}:
             canonical=_case_like(str(word['normalized']),original)

@@ -19,7 +19,8 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
-from russian_profanity import is_profanity, normalize_token, profanity_spans, _HULA_PREPOSITIONS, _is_hulya_question
+from russian_profanity import (complete_profanity_verb, is_profanity, literal_dog_noun, normalize_token,
+                               profanity_spans, _HULA_PREPOSITIONS, _is_hulya_question)
 
 
 class LineOCRError(RuntimeError):
@@ -366,6 +367,12 @@ def _canonical_word(word: str) -> str:
         if candidate.startswith('пзд'):
             return 'пи' + candidate[1:]
     visual = unicodedata.normalize('NFC', word.casefold()).translate(_OCR_VISUAL)
+    # A root match can survive a damaged ending. Accept a mixed reading
+    # only if it reconstructs a complete form without moving glyph offsets.
+    if re.search('[a-z]',token) and re.search('[а-яё]',token):
+        candidate = visual.replace('r','р')
+        if len(candidate)==len(word) and complete_profanity_verb(candidate) and is_profanity(candidate):
+            token = normalize_token(candidate)
     if visual != word.casefold() and not is_profanity(token) and is_profanity(visual):
         if len(visual) >= 3 and not _known_word(word):
             token = normalize_token(visual)
@@ -534,7 +541,8 @@ def _split_fused(text, start, end, chars):
     # A fully inflected known vulgar family is already one lexical word.
     # In particular the hard-sign verbal prefixes must not become a separate
     # neutral token (разъебали, съебался, въебу).
-    if _JOINED_FORMS.fullmatch(source.casefold().replace('ё','е')):
+    whole = _canonical_word(source)
+    if _JOINED_FORMS.fullmatch(whole.replace('ё','е')) or complete_profanity_verb(whole):
         return None
     # All original glyphs must be available to place an edit safely.
     if not complete:
@@ -789,6 +797,9 @@ def _words(text, chars, line_box, alternate_text=None):
             word['profane']=False
             word['contextual_exception']='hula_gerund'
     for word,following in zip(merged,merged[1:]):
+        if literal_dog_noun(text,word['start'],word['end']):
+            word['profane']=False
+            word['contextual_exception']='literal_dog'
         if _geographic_title(word,following,text[word['end']:following['start']]):
             word['profane']=False
             word['contextual_exception']='geographic_title'

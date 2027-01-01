@@ -654,6 +654,7 @@ def _verify_preserved_spans(plane, current, proposed, rendered, reads):
     before=plane.warp(np.asarray(current.convert('RGBA')))
     after=plane.warp(np.asarray(proposed.convert('RGBA')))
     edits=[edit for edit,_ in rendered]
+    expected_line=_key(apply_line_edits(plane.line,edits))
     for char,(l,t,r,b) in plane.char_boxes:
         if not char['text'].strip() or any(char['start']<edit['end'] and char['end']>edit['start']
                                              for edit in edits):
@@ -672,7 +673,13 @@ def _verify_preserved_spans(plane, current, proposed, rendered, reads):
         contextual=any(read['confidence']>=.50 and not read['profane']
                        and any(_key(token)==expected for token in re.findall(r'[А-Яа-яЁё]+',read['text']))
                        for read in reads)
-        if not contextual:
+        # Condensed fonts can lose an inter-word space in the verification
+        # pass. Require an exact whole caption AND an independent crop read
+        # in this case. Substrings of unrelated words are not evidence.
+        if not contextual and not any(
+                not read['profane'] and read['confidence']>=.85
+                and _key(read['text'])==expected_line and expected_line.count(expected)==1
+                for read in reads):
             return False
         l,t,r,b=evidence['plane_new_ink']
         margin=max(2,evidence.get('rendered_stroke',0)+1)
@@ -689,7 +696,11 @@ def _verify_preserved_spans(plane, current, proposed, rendered, reads):
                 return False
             if _key(text)==expected and confidence>=.65:
                 exact.append(confidence)
-        if exact and max(exact)>=.72 and contextual:
+        if not contextual:
+            if not exact or max(exact)<.85:
+                return False
+            continue
+        if exact and max(exact)>=.72:
             continue
         if not exact or (len(exact)<2 and max(exact)<.88):
             # Very small isolated italic words may need their line context.

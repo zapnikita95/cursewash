@@ -138,6 +138,13 @@ def _eb_emphatic_index():
                 'ывался','ывалась','ывалось','ывались','ывайся','ывайтесь','ываясь','ывавшись',
                 *('ывающ'+e+'ся' for e in adjective),*('ывавш'+e+'ся' for e in adjective))
     forms={'еб'+ending for ending in direct+reflexive}
+    for stem, endings in (
+        ('еблан', ('ить','ю','ишь','ит','им','ите','ят','ил','ила','ило','или','ь','ьте')),
+        ('хуяр', ('ить','ю','ишь','ит','им','ите','ят','ил','ила','ило','или','ь','ьте')),
+        ('хуяч', ('ить','у','ишь','ит','им','ите','ат','ил','ила','ило','или','ь','ьте')),
+        ('ебаш', ('ить','у','ишь','ит','им','ите','ат','ил','ила','ило','или','ь','ьте')),
+    ):
+        forms.update(stem+ending for ending in endings)
     for prefix in ('по','вы','отъ','до','за','на','про','съ','разъ','у','въ','подъ','пере'):
         forms.update(prefix+'еб'+ending for ending in direct+reflexive+habitual)
     index={}
@@ -148,6 +155,12 @@ def _eb_emphatic_index():
         collapsed=re.sub(r'(.)\1+',r'\1',normalized)
         index.setdefault(collapsed,[]).append(form)
     return exact,index
+
+
+def complete_profanity_verb(token: str) -> bool:
+    """Whole-word evidence for OCR segmentation, never a substring test."""
+    value=normalize_token(token)
+    return value in _eb_emphatic_index()[0] or bool(emphatic_profanity(value))
 
 
 def emphatic_profanity(token: str) -> str | None:
@@ -185,11 +198,26 @@ def is_elongated_blya(token: str) -> bool:
             and bool(_ELONGATED_BLYA.fullmatch(normalized)))
 
 
+def literal_dog_noun(text: str, start: int, end: int) -> bool:
+    """Limit the neutral animal sense to an explicit breeding/nursing clause."""
+    if text[start:end].casefold()!='сука':
+        return False
+    return bool(re.match(
+        r'\s+(?:ощенил[ао]сь\b|(?:кормит|кормила|выкармливает|выкормила|родила|принесла)'
+        r'\s+(?:(?:своих|всех|двоих|троих|четверых|пятерых|шестерых|семерых|'
+        r'двух|трёх|трех|четырёх|четырех|пять|шесть|семь|новорождённых|новорожденных|'
+        r'маленьких|\d+)\s+){0,3}щен(?:ят|ков|ка)\b)',
+        text[end:],re.I))
+
+
 def _token_matches(text: str):
     """Do not mark the noun хула in an explicit prepositional construction."""
     previous=None
     for match in _TOKEN.finditer(text):
         token=normalize_token(match.group())
+        if token=='сука' and literal_dog_noun(text,match.start(),match.end()):
+            previous=match
+            continue
         if (token=='хуле' and previous is not None
                 and normalize_token(previous.group()) in _HULA_PREPOSITIONS
                 and text[previous.end():match.start()].isspace()):
