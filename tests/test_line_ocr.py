@@ -33,6 +33,15 @@ def sample(text, text_units=None, *, confidence=.95):
 
 
 class LineOCRTest(unittest.TestCase):
+    def test_joined_imperative_preserves_clean_verb_and_all_glyphs(self):
+        from line_semantic import plan_edits
+        row=sample('Отойдинахуй')
+        self.assertEqual([(w['text'],w['profane']) for w in row['words']],
+                         [('Отойди',False),('нахуй',True)])
+        result=plan_edits([row],allow_model=False)[0]
+        self.assertEqual(result['expected'],'Отойди уже')
+        self.assertEqual(result['edits'][0]['start'],6)
+
     def test_complete_verbs_survive_internal_gaps_and_mixed_glyphs(self):
         from line_semantic import plan_edits
         for text, spaced, raw, normalized, expected in (
@@ -367,6 +376,39 @@ class LineOCRTest(unittest.TestCase):
                 self.assertFalse(any(w['profane'] for w in sample(text)['words']))
                 continue
             self.assertEqual([w['text'] for w in sample(text)['words'] if w['profane']],[text])
+
+    def test_latin_account_fragments_do_not_create_expletives(self):
+        from line_semantic import plan_edits
+        for text in ('@studio.ent', 'archive.ENT', 'maker.ent.', '.ent', 'ENT',
+                     'ent.media', '@neo.nox', 'n0x', 'studio.enta', 'content',
+                     '@music.еnt', 'photo.enт', 'еnt.records', '@еnt'):
+            with self.subTest(text=text):
+                self.assertFalse(is_profanity(ocr.normalize_profanity(text)))
+                row=sample(text)
+                self.assertFalse(any(w['profane'] for w in row['words']))
+                plan=plan_edits([row],allow_model=False)[0]
+                self.assertEqual(plan['expected'],text)
+                self.assertFalse(plan['edits'] or plan['unresolved'])
+
+    def test_latin_handle_does_not_hide_neighbouring_profanity(self):
+        from line_semantic import plan_edits
+        for text,target in (('@studio.ent БЛЯ', 'БЛЯ'), ('@archive.ent ёnta', 'ёnta'),
+                            ('@no.nox ХУЯRИТЬ', 'ХУЯRИТЬ'), ('епт studio.ent', 'епт'),
+                            ('studio.ent.xуй', 'xуй'), ('@ent.PIZDA', 'PIZDA'),
+                            ('studio.ent blyat', 'blyat'), ('khuy @neo.nox', 'khuy'),
+                            ('@studio.епт', 'епт'), ('@art.еnt еnt', 'еnt'),
+                            ('@art.enт eпт', 'eпт'), ('@art.еnt ёnta', 'ёnta')):
+            with self.subTest(text=text):
+                row=sample(text)
+                self.assertTrue(is_profanity(ocr.normalize_profanity(text)))
+                bad,=[w for w in row['words'] if w['profane']]
+                self.assertEqual(text[bad['start']:bad['end']],target)
+                plan=plan_edits([row],allow_model=False)[0]
+                # Even a transliteration without a vetted replacement
+                # must remain a target for the censor.
+                self.assertTrue(plan['edits'] or plan['unresolved'])
+                for item in plan['edits']+plan['unresolved']:
+                    self.assertEqual(text[item['start']:item['end']],target)
 
     def test_visual_aliases_and_explicit_masks(self):
         for text in ('CYKA','6ля','ё6о60','НИЗДЕЦ','пuздец','хүй','ёnta','Бл*ть','ye6y'):

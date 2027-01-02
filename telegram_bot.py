@@ -15,7 +15,7 @@ STATE = ROOT / '.bot-state.json'
 TOKEN = ROOT / '.bot-secret.dpapi'
 MAX_FILE = 20 * 1024 * 1024
 # Increment when OCR, profanity rules, sticker rendering or naming changes.
-PACK_PROCESSING_VERSION = 49
+PACK_PROCESSING_VERSION = 50
 BOT_DESCRIPTION = ('Привет! 👋 Я помогу убрать мат из стикеров, картинок, видео и аудио.\n\n'
                    'Пришли файл или ссылку на стикерпак — верну обработанный результат. '
                    'Каждый день доступно 10 обработок ✨')
@@ -227,6 +227,21 @@ def format_remaining(bounds, elapsed=0):
     if high >= 120:
         return f'Осталось примерно {max(1,math.floor(low/60))}–{max(1,math.ceil(high/60))} мин. Сборка и отправка отдельно.'
     return f'Осталось примерно {math.floor(low)}–{math.ceil(high)} с. Сборка и отправка отдельно.'
+
+
+class VideoEstimator:
+    """Exclude the once-per-file scout and wait for steady frame throughput."""
+    def __init__(self):
+        self.first = None
+
+    def update(self, done, total, now):
+        if self.first is None or done <= 1:
+            self.first = (done, now)
+            return None
+        start, timestamp = self.first
+        if done-start < 24 or now-timestamp < 1:
+            return None
+        return remaining_bounds(now-timestamp, done-start, total-start)
 
 
 class AudioEstimator:
@@ -826,11 +841,12 @@ def main(resume_pack=None, *, dispatcher=None):
                 import threading
                 frame_started = time.monotonic()
                 video_done = threading.Event()
+                frame_estimator = VideoEstimator()
                 progress.set_estimate(None)
                 progress.update('Обрабатываю надписи на видео. Оцениваю время…', force=True)
                 def on_frames(done, total):
                     valid = isinstance(done,int) and isinstance(total,int) and total > 0 and 0 <= done <= total
-                    progress.set_estimate(remaining_bounds(time.monotonic()-frame_started, done, total) if valid else None)
+                    progress.set_estimate(frame_estimator.update(done,total,time.monotonic()) if valid else None)
                     if valid:
                         progress.update('Надписи на видео: ' + progress_bar(done, total))
                     else:

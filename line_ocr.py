@@ -350,7 +350,7 @@ def _glyphs(text, units, width, height, sx, sy):
     return result
 
 
-def _canonical_word(word: str) -> str:
+def _canonical_word(word: str, *, line='', start=0) -> str:
     token = normalize_token(word)
     # Stickers frequently use an OCR-friendly visual alphabet: Latin capitals
     # mixed with Cyrillic, a six in place of «б», or a non-Russian Cyrillic «ү».
@@ -367,6 +367,18 @@ def _canonical_word(word: str) -> str:
         if candidate.startswith('пзд'):
             return 'пи' + candidate[1:]
     visual = unicodedata.normalize('NFC', word.casefold()).translate(_OCR_VISUAL)
+    # Tight OCR crops often isolate a short account-name segment. Reading
+    # Latin n as Cyrillic п alone can manufacture «епт» or «пох» there.
+    # Keep the original Latin token eligible for direct transliteration
+    # checks. Mixed-script evidence and stronger visual roots still apply.
+    if 'n' in token and visual in {'епт', 'епта', 'пох'}:
+        # OCR can also return a Cyrillic е or т in an otherwise Latin
+        # account. Restrict that mixed-script exception to one segment.
+        end = start + len(word)
+        if (token.isascii() or (start and line[start-1]=='@')
+                or re.fullmatch(r'[a-zA-Z0-9_]{2}\.', line[max(0,start-3):start])
+                or re.fullmatch(r'\.[a-zA-Z0-9_]{2}', line[end:end+3])):
+            return token
     # A root match can survive a damaged ending. Accept a mixed reading
     # only if it reconstructs a complete form without moving glyph offsets.
     if re.search('[a-z]',token) and re.search('[а-яё]',token):
@@ -406,7 +418,8 @@ def _canonical_word(word: str) -> str:
 def normalize_profanity(text: str) -> str:
     """Normalize word spellings for profanity checks without changing separators."""
     pattern = re.compile(_MASKED_WORD.pattern + '|' + _WORD.pattern, re.I)
-    return pattern.sub(lambda match: _canonical_word(match.group()), str(text))
+    text = str(text)
+    return pattern.sub(lambda m: _canonical_word(m.group(),line=text,start=m.start()), text)
 
 
 def _function_form(text):
@@ -544,9 +557,19 @@ def _split_fused(text, start, end, chars):
     whole = _canonical_word(source)
     if _JOINED_FORMS.fullmatch(whole.replace('ё','е')) or complete_profanity_verb(whole):
         return None
+    # A complete transliterated root can start with a glyph resembling a
+    # Russian preposition. Do not split «khuy» into neutral «k» and «huy».
+    if whole.isascii() and whole.isalpha() and profanity_spans(whole)==[(0,len(whole))]:
+        return None
     # All original glyphs must be available to place an edit safely.
     if not complete:
         return None
+    # A recognizer can join an entire imperative to its directional particle
+    # in handwriting. Both forms and every source glyph must be accounted for.
+    joined=re.fullmatch(r'(отойдите|отойди|идите|иди|уйдите|уйди|валите|вали|пош[её]л|пошла|пошли)(нахуй|нахер|нахрен)',source,re.I)
+    if joined:
+        seam=start+joined.end(1)
+        return [(start,seam),(seam,end)]
     prefixes = {i: p for i in range(n-2) if (p := _neutral_parts(source[:i])) is not None}
     suffixes = {j: p for j in range(3, n+1) if (p := _neutral_parts(source[j:])) is not None}
     best = None
@@ -625,7 +648,7 @@ def _word(text, start, end, chars, line_box, sole=False):
         # when character alignment is absent. Multiword lines need glyphs.
         box = line_box or box
     source = text[start:end]
-    normalized = _canonical_word(source)
+    normalized = _canonical_word(source,line=text,start=start)
     conf = sum(ch['confidence'] for ch in subset)/len(subset) if subset else 0.
     geometry = complete or (sole and box is not None)
     result={'text': source, 'start': start, 'end': end, 'box': box,

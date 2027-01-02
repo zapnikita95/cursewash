@@ -9,6 +9,113 @@ from video_text import (_TrackedTextCensor, _CaptionTrack, _caption_overlay,
 
 
 class TrackedVideoTests(unittest.TestCase):
+    def test_reverse_registration_stops_at_cut_and_keeps_live_state(self):
+        from video_text import _backfill_board
+        from collections import Counter
+        class Plane:
+            H=1
+            def process(self,raw):
+                self.H+=1
+                if raw[0,0,0]==0:return raw,[]
+                edited=raw.copy()
+                edited[1:6,2:7]=15
+                return edited,[(2,1,7,6)]
+        plane=Plane()
+        pending=[]
+        for color in [90,0,80,70,60]:
+            raw=np.full((10,10,3),color,np.uint8)
+            pending.append((Image.fromarray(raw),raw.copy(),None,None,False))
+        pending[-2][1][2,3]=161
+        stats=Counter()
+        self.assertEqual(_backfill_board(plane,pending,stats),2)
+        self.assertEqual(plane.H,1)
+        self.assertEqual(stats['plane_backfilled'],2)
+        self.assertEqual([p[1][2,3,0] for p in pending],[90,0,15,161,15])
+
+    def test_new_suffix_expands_clean_box_and_forces_fresh_read(self):
+        first=Image.new('RGB',(180,60),'white')
+        ImageDraw.Draw(first).text((6,9),'text',fill='black')
+        second=first.copy()
+        ImageDraw.Draw(second).text((102,9),'suffix',fill='black')
+        censor=_TrackedTextCensor(Path('in'),Path('out'))
+        boxes=[[(2,4,99,27)],[(2,4,147,27)]]
+        with patch('video_text._detect_caption_boxes',side_effect=boxes), \
+             patch('line_ocr.recognize_crop',side_effect=[('едем',.98),('едем трахаться',.98)]), \
+             patch.object(censor,'_rewrite_regions',return_value=(np.array(second),{})) as rewrite:
+            censor.process(first,0)
+            censor.process(second,.3)
+            rewrite.assert_called_once()
+            self.assertEqual(rewrite.call_args.args[1],boxes[1])
+
+    def test_full_read_on_empty_detection_does_not_flash_original(self):
+        image=Image.new('RGB',(166,94),'white')
+        ImageDraw.Draw(image).text((15,20),'text',fill='black')
+        report={'censored':[{'box':[11,17,49,32]}]}
+        def full(current):
+            pixels=np.array(current)
+            pixels[17:32,11:49]=83
+            return pixels,report
+        censor=_TrackedTextCensor(Path('in'),Path('out'))
+        with patch('video_text._detect_caption_boxes',return_value=[]), \
+             patch.object(censor,'_rewrite',side_effect=full) as rewrite:
+            for i,t in enumerate([0,.02,.4]):
+                current=image.copy()
+                current.putpixel((122,80),(200,100,i))
+                out,count=censor.process(current,t)
+                self.assertEqual(count,1)
+                self.assertTrue((out[17:32,11:49]==83).all())
+                self.assertEqual(tuple(out[80,122]),(200,100,i))
+            rewrite.assert_called_once()
+
+    @staticmethod
+    def _bold_caption(background, replacement=False):
+        image=Image.new('RGB',(280,56),background)
+        draw=ImageDraw.Draw(image)
+        # A fixed neighbouring word and two wide strokes. Some pixels
+        # shared by the old and new strokes will be absent from the diff.
+        target=(134,215) if replacement else (125,185)
+        for x in (14,43,*target):
+            draw.rectangle((x-2,8,x+20,48),fill='black')
+            draw.rectangle((x,10,x+18,46),fill='white')
+        return image
+
+    def test_moving_background_preserves_clean_word_and_complete_replacement(self):
+        first=self._bold_caption((24,27,34))
+        second=self._bold_caption((80,75,70))
+        edited=np.asarray(self._bold_caption((24,27,34),True))
+        mask=np.any(edited!=np.asarray(first),axis=2)
+        track=_CaptionTrack((0,0,280,56),first,'label',.98,edited,mask,0,1,'rewrite')
+        # An edge match alone cannot justify copying a stale background.
+        for same_edges in (True,False):
+            with self.subTest(same_edges=same_edges), \
+                 patch('video_text._caption_similarity',return_value=same_edges):
+                out=_caption_overlay(track,second)
+                self.assertIsNotNone(out)
+                self.assertTrue(np.array_equal(out[~mask],np.asarray(second)[~mask]))
+                self.assertTrue(np.all(out[12:45,215:234]==255))
+                self.assertTrue(np.all(out[12:45,134:153]==255))
+                self.assertTrue(np.all(out[14:40,213:215]==0))
+                restored=out[14:40,185:204].astype(float)
+                self.assertLess(np.abs(restored-[80,75,70]).mean(),6)
+        self.assertIsNone(_caption_overlay(track,self._bold_caption((80,75,70),True)))
+
+    def test_moving_background_blur_only_covers_edited_span(self):
+        import cv2
+        first=self._bold_caption((24,27,34))
+        second=self._bold_caption((80,75,70))
+        mask=np.zeros((56,280),bool)
+        mask[6:50,117:210]=True
+        edited=np.array(first)
+        edited[mask]=[140,25,30]
+        track=_CaptionTrack((0,0,280,56),first,'label',.98,edited,mask,0,1,'blur')
+        with patch('video_text._caption_similarity',return_value=False):
+            out=_caption_overlay(track,second)
+        self.assertIsNotNone(out)
+        current=np.asarray(second)
+        self.assertTrue(np.array_equal(out[~mask],current[~mask]))
+        blurred=cv2.GaussianBlur(current,(0,0),56*.20)
+        self.assertTrue(np.array_equal(out[mask],blurred[mask]))
+
     def test_visual_six_in_short_cyrillic_caption_triggers_rewrite(self):
         with tempfile.TemporaryDirectory() as td:
             p=Path(td);im=Image.new('RGB',(160,100),'white');box=(15,15,65,40)

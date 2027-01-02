@@ -24,6 +24,10 @@ _INVITE = re.compile(
     r'\b(?P<act>трах(?:аться|аца|атся)|потрахаться)\s+(?P<suffix>будем|хочешь|хотите|дава[йи])\b'
     r'|\b(?P<prefix>дава[йи]|будем|хочешь|хотите)\s+(?:трахаться|трахаца|трахатся|потрахаться)\b', re.I)
 _TOGETHER = re.compile(r'\b(?:потрахаемся|трахнемся|трахнёмся)\b', re.I)
+_PURPOSE = re.compile(
+    r'\b(?:еду|едем|едете|едут|ехал[аои]?|поехал[аои]?|ид[её]м|иду|идут|пошли|'
+    r'пойд[её]м|собираюсь|собираемся|собираются|пришли)\s+(?:сюда\s+|туда\s+)?'
+    r'(?P<act>(?:по)?трахаться)\b(?!\s+(?:с|со|над)\s)', re.I)
 _SEXUAL_SARCASTIC = re.compile(r'\bпососи\s+(?:(?:мой|мои)\s+)?(?:ху[йиияе]|член|писюн)\b', re.I)
 _EXCHANGE = re.compile(r'\bза\s+отсос\b(?=\s+(?:любо[йие]|отвечу|отвечать|вопрос|готов|сделаю|дам)\b)', re.I)
 _EXCHANGE_END = re.compile(r'^\s*(за\s+отсос)\s*[!?….,]*\s*$', re.I)
@@ -52,6 +56,8 @@ def phrase_edits(text: str, following: str = '') -> list[ObsceneEdit]:
         add(match, replacement)
     for match in _TOGETHER.finditer(text):
         add(match, 'обнимемся')
+    for match in _PURPOSE.finditer(text):
+        add(match, 'обниматься', 'act')
     for match in _SEXUAL_SARCASTIC.finditer(text):
         add(match, 'отстань')
     for match in _EXCHANGE.finditer(text):
